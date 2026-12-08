@@ -293,5 +293,97 @@ func runAuditIntelliSenseTests(_ t: TestRunner) {
                  "ED4 and with no catalog it is still a member context, not keywords")
         t.expect(CompletionMatcher.match(candidate: "FullName", query: "[Fu")?.positions == [0, 1],
                  "ED4 a bracket typed before a name does not stop it matching")
+
+        // IS11: an ON clause is completed for the join it belongs to, not the statement's
+        // last join, and only from the tables joined before it.
+        let regionalOrders = IntelliSenseObject(
+            schema: "sales", name: "Orders", kind: "table",
+            columns: [column("OrderId", 1, primaryKey: true), column("CustomerId", 2), column("RegionId", 3)])
+        let regions = IntelliSenseObject(
+            schema: "dbo", name: "Regions", kind: "table",
+            columns: [column("Id", 1, primaryKey: true), column("City", 2, type: "nvarchar(60)")])
+        let joins = CompletionEngine(catalog: IntelliSenseCatalog(
+            database: "Demo", fetchedAt: Date(), schemas: ["dbo", "sales"],
+            tables: [customers, regionalOrders, regions], routines: [],
+            relationships: [
+                IntelliSenseRelationship(name: "FK_Orders_Customers", parentSchema: "sales", parentTable: "Orders",
+                                         parentColumns: ["CustomerId"], referencedSchema: "dbo",
+                                         referencedTable: "Customers", referencedColumns: ["CustomerId"]),
+                IntelliSenseRelationship(name: "FK_Customers_Regions", parentSchema: "dbo", parentTable: "Customers",
+                                         parentColumns: ["City"], referencedSchema: "dbo",
+                                         referencedTable: "Regions", referencedColumns: ["City"]),
+                IntelliSenseRelationship(name: "FK_Orders_Regions", parentSchema: "sales", parentTable: "Orders",
+                                         parentColumns: ["RegionId"], referencedSchema: "dbo",
+                                         referencedTable: "Regions", referencedColumns: ["Id"])
+            ]))
+        func joinConditions(_ marked: String) -> [String] {
+            (result(marked, joins)?.items ?? []).filter { $0.kind == .snippet }.map(\.label)
+        }
+        let firstOn = "SELECT * FROM dbo.Customers c JOIN sales.Orders o ON | JOIN dbo.Regions r ON r.Id = c.RegionId"
+        t.equal(result(firstOn, joins)?.items.first?.label ?? "<none>", "o.CustomerId = c.CustomerId",
+                "IS11 the first ON of two is completed for its own join (Orders), not the last one (Regions)")
+        t.equal(joinConditions(firstOn), ["o.CustomerId = c.CustomerId"],
+                "IS11 a table joined after this ON (Regions) is not offered in it")
+        t.equal(joinConditions("SELECT * FROM dbo.Customers c JOIN sales.Orders o ON o.CustomerId = c.CustomerId "
+                               + "AND | JOIN dbo.Regions r ON r.Id = o.RegionId"),
+                ["o.CustomerId = c.CustomerId"], "IS11 an AND in the first ON still belongs to the first join")
+        t.equal(joinConditions("SELECT * FROM dbo.Customers c JOIN sales.Orders o ON o.CustomerId = c.CustomerId "
+                               + "JOIN dbo.Regions r ON |"),
+                ["r.City = c.City", "r.Id = o.RegionId"],
+                "IS11 the last ON is still completed from every table before it")
+
+        // IS12: a table the script creates (CREATE TABLE, SELECT ... INTO) is known by its
+        // unbracketed name and by its schema-qualified one, and what the script defines wins
+        // over a catalog table of the same name: that definition is what exists when the
+        // script runs.
+        t.equal(labels("CREATE TABLE dbo.Staging (Id int, Label nvarchar(50))\n"
+                       + "SELECT s.| FROM dbo.Staging s", engine), ["Id", "Label"],
+                "IS12 CREATE TABLE dbo.Staging is found by FROM dbo.Staging")
+        t.equal(labels("CREATE TABLE [Staging] (Id int, [Full Name] nvarchar(50))\n"
+                       + "SELECT s.| FROM [Staging] s", engine), ["Id", "Full Name"],
+                "IS12 CREATE TABLE [Staging] is found by FROM [Staging]")
+        t.equal(labels("CREATE TABLE [dbo].[Staging] (Id int, Label nvarchar(50))\n"
+                       + "SELECT s.| FROM Staging s", engine), ["Id", "Label"],
+                "IS12 CREATE TABLE [dbo].[Staging] is found by a bare FROM Staging")
+        t.equal(labels("SELECT CustomerId, FullName INTO [Snapshot] FROM dbo.Customers\n"
+                       + "SELECT x.| FROM [Snapshot] x", engine), ["CustomerId", "FullName"],
+                "IS12 SELECT ... INTO [Snapshot] is found by FROM [Snapshot]")
+        t.equal(labels("SELECT CustomerId INTO dbo.Snapshot FROM dbo.Customers\n"
+                       + "SELECT x.| FROM dbo.Snapshot x", engine), ["CustomerId"],
+                "IS12 SELECT ... INTO dbo.Snapshot is found by FROM dbo.Snapshot")
+
+        let staleStaging = IntelliSenseObject(schema: "dbo", name: "Staging", kind: "table",
+                                              columns: [column("LegacyId", 1), column("LegacyName", 2)])
+        let stagingCatalog = IntelliSenseCatalog(
+            database: "Demo", fetchedAt: Date(), schemas: ["dbo", "sales"],
+            tables: [customers, orders, staleStaging], routines: [])
+        let withStaging = CompletionEngine(catalog: stagingCatalog)
+        t.equal(labels("CREATE TABLE dbo.Staging (Id int, Label nvarchar(50))\n"
+                       + "SELECT s.| FROM dbo.Staging s", withStaging), ["Id", "Label"],
+                "IS12 the script's CREATE TABLE wins over the catalog's table of the same name")
+        t.equal(labels("CREATE TABLE etl.Staging (Id int)\nSELECT s.| FROM dbo.Staging s", withStaging),
+                ["LegacyId", "LegacyName"], "IS12 a table created in another schema does not stand in for it")
+        t.equal(labels("CREATE TABLE dbo.Staging (Id int)\nSELECT c.| FROM dbo.Customers c", withStaging),
+                ["CustomerId", "FullName", "City"], "IS12 a name only the catalog has still answers from the catalog")
+        let ownStar = "CREATE TABLE dbo.Staging (Id int, Label nvarchar(50))\nSELECT * FROM dbo.Staging"
+        let ownStarExpansion = SQLAssist.expandWildcards(script: ownStar, offset: ownStar.utf16.count,
+                                                         catalog: stagingCatalog)
+        t.expect(ownStarExpansion == nil,
+                 "IS12 a * over the script's own table is not expanded to the catalog's older columns",
+                 ownStarExpansion?.text ?? "nil")
+
+        func fromItem(_ script: String, _ label: String) -> CompletionItem? {
+            result(script + "\nSELECT * FROM |", engine)?.items.first { $0.label == label }
+        }
+        t.equal(fromItem("CREATE TABLE [Staging] (Id int)", "Staging")?.insertText ?? "<not offered>", "Staging",
+                "IS12 FROM offers CREATE TABLE [Staging] as Staging, not [Staging]")
+        t.equal(fromItem("CREATE TABLE [Staging Area] (Id int)", "Staging Area")?.insertText ?? "<not offered>",
+                "[Staging Area]", "IS12 a name that needs brackets is inserted with them")
+        t.equal(fromItem("CREATE TABLE etl.Staging (Id int)", "Staging")?.insertText ?? "<not offered>", "etl.Staging",
+                "IS12 a table created outside dbo is inserted with its schema")
+        t.equal(fromItem("CREATE TABLE #ids (Id int)", "#ids")?.insertText ?? "<not offered>", "#ids",
+                "IS12 a temp table is still inserted as it is written")
+        t.equal(fromItem("DECLARE @ids TABLE (Id int)", "@ids")?.insertText ?? "<not offered>", "@ids",
+                "IS12 a table variable is still inserted as it is written")
     }
 }

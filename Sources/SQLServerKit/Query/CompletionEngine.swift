@@ -52,9 +52,10 @@ public struct CompletionEngine: Sendable {
         }
 
         // An ON clause with more than one table in scope is asking for the foreign key
-        // that already describes the relationship.
+        // that already describes the relationship: of the join the ON belongs to, which
+        // is not always the statement's last.
         if context.isJoinCondition, let catalog, context.sources.count >= 2,
-           let joined = context.sources.last {
+           let joined = context.joinOwner ?? context.sources.last {
             let suggestions = SQLAssist.joinConditions(
                 script: script, offset: offset,
                 joining: joined.table, alias: joined.alias, catalog: catalog)
@@ -263,14 +264,29 @@ public struct CompletionEngine: Sendable {
         return items
     }
 
-    /// CTEs, temp tables and table variables the script has defined by the caret.
+    /// CTEs, temp tables, table variables and tables the script has defined by the caret,
+    /// each name once, as its latest definition has it. They rank above the catalog's
+    /// tables, a same-named one included: the script's definition is what exists when it runs.
     private func localTableCompletions(context: IntelliSenseContext) -> [CompletionItem] {
-        context.localDefinitions.map { definition in
-            CompletionItem(id: "local:\(definition.name.lowercased())",
-                           label: definition.name, kind: .table,
-                           detail: definition.description, documentation: "",
-                           insertText: definition.name, sortPriority: 90)
+        func quoted(_ name: String) -> String {
+            SQLIdentifier.isRegular(name) ? name : SQLIdentifier.quote(name)
         }
+        var seen = Set<String>()
+        return context.localDefinitions.reversed().compactMap { definition -> CompletionItem? in
+            // A bare name binds to dbo, so a table created anywhere else keeps its schema.
+            let schema = definition.schema.flatMap {
+                $0.caseInsensitiveCompare("dbo") == .orderedSame ? nil : $0
+            }
+            let id = "local:" + (schema.map { "\($0.lowercased())." } ?? "") + definition.name.lowercased()
+            guard seen.insert(id).inserted else { return nil }
+            // #t and @t are written as they are; a bracket would make @t a table's name.
+            var insertText = definition.kind == .tempTable || definition.kind == .tableVariable
+                ? definition.name : quoted(definition.name)
+            if let schema { insertText = quoted(schema) + "." + insertText }
+            return CompletionItem(id: id, label: definition.name, kind: .table,
+                                  detail: definition.description, documentation: "",
+                                  insertText: insertText, sortPriority: 90)
+        }.reversed()
     }
 
     /// The type and nullability of a catalog column, or where a column with no

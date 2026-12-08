@@ -624,8 +624,11 @@ struct IntelliSenseContext {
         /// while the outer query stays visible to a correlated one.
         var path: [Int] = []
         /// Set when the script defines the source itself: a CTE, a derived table, a
-        /// temp table or a table variable.
+        /// temp table, a table variable or a table it creates.
         var local: LocalDefinition?
+        /// The index of the reference's first token, so a JOIN's ON can be matched with
+        /// the table it joins.
+        var start = 0
 
         /// Whether `name` is this source's alias or, failing that, its table.
         func isCalled(_ name: String) -> Bool {
@@ -644,6 +647,9 @@ struct IntelliSenseContext {
     var prefersRoutines = false
     /// True when the caret sits in a JOIN ... ON clause.
     var isJoinCondition = false
+    /// The table whose ON clause holds the caret: the last one named before that ON at its
+    /// depth, which in `a JOIN b ON | JOIN c ON …` is b, not the statement's last table.
+    var joinOwner: Source?
     /// True when the caret is inside a string literal or a comment, where nothing is
     /// worth offering and a popup would only get in the way of the text.
     var isSuppressed = false
@@ -718,8 +724,13 @@ struct IntelliSenseContext {
         }
 
         let upper = anchor.text.uppercased()
-        if upper == "ON" || (upper == "AND" && anchorIsInsideOnClause(significant, anchorIndex)) {
+        let onIndex: Int? = upper == "ON" ? anchorIndex
+            : upper == "AND" ? onClause(significant, continuedAt: anchorIndex, from: statement.lowerBound)
+            : nil
+        if let onIndex {
             context.isJoinCondition = true
+            let onPath = groupPath(significant, at: onIndex, in: statement)
+            context.joinOwner = context.sources.last { $0.start < onIndex && $0.path == onPath }
         }
         switch upper {
         case "FROM", "JOIN", "INTO", "UPDATE", "TABLE", "APPLY":
@@ -746,18 +757,19 @@ struct IntelliSenseContext {
         return closers % 2 == 0
     }
 
-    /// Walk back from an AND to see whether it continues an ON clause rather than a WHERE.
-    private static func anchorIsInsideOnClause(_ tokens: [TSQLToken], _ index: Int) -> Bool {
+    /// The ON an AND at `index` continues, walking back no further than the statement's
+    /// start; nil when the AND belongs to a WHERE or another clause instead.
+    private static func onClause(_ tokens: [TSQLToken], continuedAt index: Int, from start: Int) -> Int? {
         var cursor = index - 1
-        while cursor >= 0 {
+        while cursor >= start {
             let upper = tokens[cursor].text.uppercased()
-            if upper == "ON" { return true }
+            if upper == "ON" { return cursor }
             if ["WHERE", "SELECT", "FROM", "GROUP", "ORDER", "HAVING"].contains(upper) {
-                return false
+                return nil
             }
             cursor -= 1
         }
-        return false
+        return nil
     }
 
     /// Bound the search to the statement around the caret so aliases from an earlier
@@ -842,8 +854,26 @@ struct IntelliSenseContext {
             definitions.last { $0.name.caseInsensitiveCompare(name) == .orderedSame }
         }
 
+        /// A table the script creates, named with its schema. Only CREATE TABLE and
+        /// SELECT … INTO make one (a CTE, a temp table or a table variable never has a
+        /// schema), and one created without a schema is in dbo. When the catalog has a
+        /// table of the same name too, this wins: it is what exists once the script runs.
+        func createdTable(named name: String, schema: String, database: String?) -> LocalDefinition? {
+            func same(_ left: String?, _ right: String?) -> Bool {
+                guard let left, let right else { return left == nil && right == nil }
+                return left.caseInsensitiveCompare(right) == .orderedSame
+            }
+            return definitions.last { definition in
+                definition.kind == .table
+                    && definition.name.caseInsensitiveCompare(name) == .orderedSame
+                    && same(definition.schema ?? "dbo", schema)
+                    && same(definition.database, database)
+            }
+        }
+
         /// One table source at `start`, which is left past its name, arguments and alias.
         func readSource(_ start: inout Int, path referencePath: [Int]) {
+            let referenceStart = start
             // A derived table: FROM (SELECT …) [AS] alias [(columns)]. Its own sources
             // are parsed by the loop as it walks into the group, with their deeper path.
             if let body = LocalSources.group(openingAt: start, in: tokens, limit: range.upperBound) {
@@ -858,7 +888,7 @@ struct IntelliSenseContext {
                         named: alias, body: body, columnList: columnList, in: tokens,
                         definitions: definitions)
                     sources.append(Source(schema: nil, table: alias, alias: alias,
-                                          path: referencePath, local: local))
+                                          path: referencePath, local: local, start: referenceStart))
                 }
                 return
             }
@@ -871,8 +901,14 @@ struct IntelliSenseContext {
             }
             let alias = readAlias(&start)
             var source = Source(database: reference.database, schema: reference.schema,
-                                table: reference.name, alias: alias, path: referencePath)
-            if reference.schema == nil { source.local = definition(named: reference.name) }
+                                table: reference.name, alias: alias, path: referencePath,
+                                start: referenceStart)
+            if let schema = reference.schema {
+                source.local = createdTable(named: reference.name, schema: schema,
+                                            database: reference.database)
+            } else {
+                source.local = definition(named: reference.name)
+            }
             sources.append(source)
         }
 

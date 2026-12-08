@@ -25,13 +25,20 @@ struct LocalDefinition {
         case star(qualifier: String?)
     }
 
+    /// Unquoted, as every other name IntelliSense compares.
     var name: String
     var kind: Kind
     var columns: [Column]
     /// The FROM sources of the defining query, for expanding a star.
     var sources: [IntelliSenseContext.Source]
+    /// The schema and database a created table was named with (CREATE TABLE etl.Staging),
+    /// unquoted; nil when it was named without them.
+    var schema: String? = nil
+    var database: String? = nil
 
-    var description: String { "\(kind.description) \(name)" }
+    var description: String {
+        "\(kind.description) " + (schema.map { "\($0).\(name)" } ?? name)
+    }
 }
 
 /// Finds the tables a script defines for itself, so a CTE or a temp table can be
@@ -125,11 +132,12 @@ enum LocalSources {
             if word == "CREATE", index + 1 < range.upperBound,
                tokens[index + 1].text.uppercased() == "TABLE" {
                 var cursor = index + 2
-                if let name = readLastNamePart(tokens, &cursor, limit: range.upperBound),
+                if let name = readTableName(tokens, &cursor, limit: range.upperBound),
                    let list = group(openingAt: cursor, in: tokens, limit: range.upperBound) {
-                    result.append(LocalDefinition(name: name.text,
-                                                  kind: name.kind == .tempTable ? .tempTable : .table,
-                                                  columns: ddlColumns(tokens, in: list), sources: []))
+                    result.append(LocalDefinition(name: name.name,
+                                                  kind: name.isTemp ? .tempTable : .table,
+                                                  columns: ddlColumns(tokens, in: list), sources: [],
+                                                  schema: name.schema, database: name.database))
                     index = list.upperBound
                     continue
                 }
@@ -167,13 +175,14 @@ enum LocalSources {
                 if word == "FROM" || word == "WHERE" { return nil }
                 if word == "INTO" {
                     var cursor = index + 1
-                    guard let name = readLastNamePart(tokens, &cursor, limit: limit) else { return nil }
+                    guard let name = readTableName(tokens, &cursor, limit: limit) else { return nil }
                     return LocalDefinition(
-                        name: name.text,
-                        kind: name.kind == .tempTable ? .tempTable : .table,
+                        name: name.name,
+                        kind: name.isTemp ? .tempTable : .table,
                         columns: selectListColumns(tokens, selectAt: selectIndex, limit: limit),
                         sources: IntelliSenseContext.parseSources(tokens, in: selectIndex..<limit,
-                                                                  definitions: definitions))
+                                                                  definitions: definitions),
+                        schema: name.schema, database: name.database)
                 }
             }
             index += 1
@@ -381,23 +390,32 @@ enum LocalSources {
         return (group.lowerBound + 1)..<(group.upperBound - 1)
     }
 
-    /// Reads `a.b.c`, `#t` or `@t` and returns its last part, moving `cursor` past it.
-    static func readLastNamePart(_ tokens: [TSQLToken], _ cursor: inout Int,
-                                 limit: Int) -> TSQLToken? {
+    /// Reads the name a table is created with (`t`, `[s].[t]`, `db.s.t`, `db..t`, `#t`),
+    /// unquoted and in its parts, moving `cursor` past it. Like a CTE's name, it is stored
+    /// without brackets, so FROM [t] and FROM t both find it.
+    static func readTableName(_ tokens: [TSQLToken], _ cursor: inout Int, limit: Int)
+        -> (database: String?, schema: String?, name: String, isTemp: Bool)? {
+        var parts: [String] = []
         var last: TSQLToken?
         while cursor < limit {
             let token = tokens[cursor]
             guard token.kind == .identifier || token.kind == .quotedIdentifier
                     || token.kind == .tempTable || token.kind == .variable else { break }
+            parts.append(IntelliSenseCatalog.unquote(token.text))
             last = token
             cursor += 1
-            if cursor < limit, tokens[cursor].kind == .punctuation, tokens[cursor].text == "." {
+            guard cursor < limit, tokens[cursor].kind == .punctuation, tokens[cursor].text == "." else { break }
+            cursor += 1
+            // db..t leaves the schema out: the second dot is an empty part.
+            while cursor < limit, tokens[cursor].kind == .punctuation, tokens[cursor].text == "." {
+                parts.append("")
                 cursor += 1
-                continue
             }
-            break
         }
-        return last
+        guard let last, let name = parts.last, !name.isEmpty else { return nil }
+        let schema = parts.count >= 2 && !parts[parts.count - 2].isEmpty ? parts[parts.count - 2] : nil
+        let database = parts.count >= 3 ? parts[parts.count - 3] : nil
+        return (database, schema, name, last.kind == .tempTable)
     }
 
     static func isName(_ token: TSQLToken) -> Bool {

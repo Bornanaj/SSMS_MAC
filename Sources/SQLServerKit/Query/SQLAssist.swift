@@ -236,8 +236,19 @@ public enum SQLAssist {
         let target = IntelliSenseCatalog.unquote(table)
         let targetPrefix = alias ?? target
 
+        // An ON names only the tables joined before its own: in `a JOIN b ON | JOIN c`,
+        // c is not in scope yet, and a condition on it would not bind.
+        func isJoined(_ source: IntelliSenseContext.Source) -> Bool {
+            source.table.caseInsensitiveCompare(target) == .orderedSame
+                && (source.alias ?? source.table).caseInsensitiveCompare(targetPrefix) == .orderedSame
+        }
+        let joined = context.joinOwner.flatMap { isJoined($0) ? $0 : nil }
+            ?? context.sources.last(where: isJoined)
+        let partners = joined.map { joined in context.sources.filter { $0.start < joined.start } }
+            ?? context.sources
+
         var suggestions: [JoinSuggestion] = []
-        for source in context.sources {
+        for source in partners {
             let other = source.table
             guard other.caseInsensitiveCompare(target) != .orderedSame else { continue }
             let otherPrefix = source.alias ?? other
