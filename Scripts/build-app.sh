@@ -11,7 +11,7 @@ set -euo pipefail
 CONFIG="${1:-debug}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/build/SSMS for Mac.app"
-VERSION="1.7.1"
+VERSION="1.7.2"
 if [ "$CONFIG" = "release" ]; then UNIVERSAL="${UNIVERSAL:-1}"; else UNIVERSAL="${UNIVERSAL:-0}"; fi
 
 cd "$ROOT"
