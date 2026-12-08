@@ -160,6 +160,13 @@ public struct FlatFileImporter: Sendable {
         let effectiveBatch = max(1, min(batchSize, 1000))
         var imported = 0
         var index = 0
+        // One date pattern per column, chosen from every row of the file.
+        let dateFormats = included.map { mapping -> String? in
+            guard Self.isDateType(mapping.sqlType.lowercased()) else { return nil }
+            return FlatFileImporter.dateFormat(for: rows.map {
+                mapping.sourceIndex < $0.count ? $0[mapping.sourceIndex] : ""
+            })
+        }
 
         while index < rows.count {
             let end = min(index + effectiveBatch, rows.count)
@@ -167,11 +174,11 @@ public struct FlatFileImporter: Sendable {
             tuples.reserveCapacity(end - index)
 
             for (offset, row) in rows[index..<end].enumerated() {
-                let values = try included.map { mapping -> String in
+                let values = try zip(included, dateFormats).map { mapping, dateFormat -> String in
                     let raw = mapping.sourceIndex < row.count ? row[mapping.sourceIndex] : ""
                     do {
                         return try FlatFileImporter.literal(raw, sqlType: mapping.sqlType,
-                                                            nullable: mapping.isNullable)
+                                                            nullable: mapping.isNullable, dateFormat: dateFormat)
                     } catch {
                         // 1-based file line, counting the header row the user can see.
                         let line = index + offset + 1 + (preview.hasHeaderRow ? 1 : 0)
@@ -341,15 +348,93 @@ public struct FlatFileImporter: Sendable {
         return (max(precision, 1), min(maxScale, precision))
     }
 
+    /// The patterns inference accepts, in the order it tries them. `literal` reads dates with
+    /// the same ones, so a value is sent the way it was understood.
+    private static let datePatterns = ["yyyy-MM-dd", "yyyy/MM/dd", "MM/dd/yyyy", "dd/MM/yyyy", "dd.MM.yyyy"]
+    private static let dateTimePatterns = ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm",
+                                           "MM/dd/yyyy HH:mm:ss", "yyyy-MM-dd HH:mm:ss.SSS"]
+
     private static func looksLikeDate(_ value: String) -> Bool {
-        let patterns = ["yyyy-MM-dd", "yyyy/MM/dd", "MM/dd/yyyy", "dd/MM/yyyy", "dd.MM.yyyy"]
-        return matches(value, patterns: patterns)
+        matches(value, patterns: datePatterns)
     }
 
     private static func looksLikeDateTime(_ value: String) -> Bool {
-        let patterns = ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm",
-                        "MM/dd/yyyy HH:mm:ss", "yyyy-MM-dd HH:mm:ss.SSS"]
-        return matches(value, patterns: patterns)
+        matches(value, patterns: dateTimePatterns)
+    }
+
+    private static func isDateType(_ loweredType: String) -> Bool {
+        loweredType.hasPrefix("date") || loweredType.hasPrefix("smalldatetime")
+    }
+
+    /// The pattern a whole column of dates is read with: the first, in inference's order, that
+    /// fits every value. One value at a time, 03/04/2024 would be read month first even in a
+    /// column whose 25/12/2024 shows the day comes first. nil when no single pattern fits.
+    public static func dateFormat(for values: [String]) -> String? {
+        let patterns = datePatterns + dateTimePatterns
+        // A value no pattern reads (31/04/2024) is sent as written whatever is chosen, so it
+        // has no say in the choice.
+        let readable = values.map { $0.trimmingCharacters(in: .whitespaces) }.filter { value in
+            patterns.contains { neutralDate(value, pattern: $0) != nil }
+        }
+        guard !readable.isEmpty else { return nil }
+        return patterns.first { pattern in
+            readable.allSatisfy { neutralDate($0, pattern: pattern) != nil }
+        }
+    }
+
+    /// `value` read strictly with `pattern` (its own separators, a four-digit year, one or two
+    /// digits in the other fields, a real calendar date) and written as a literal the server
+    /// reads the same under every language and DATEFORMAT: 'yyyyMMdd', or ISO 8601 with a T
+    /// when there is a time. nil when the value does not fit: the formatter inference uses is
+    /// lenient enough to read "01/05/24" as the year 1, and that text is better sent as written.
+    static func neutralDate(_ value: String, pattern: String) -> String? {
+        let text = Array(value.unicodeScalars)
+        let format = Array(pattern.unicodeScalars)
+        var fields: [Unicode.Scalar: String] = [:]
+        var position = 0
+        var index = 0
+        while index < format.count {
+            let symbol = format[index]
+            if symbol == "'" {
+                // A quoted literal, such as the T between the date and the time.
+                index += 1
+                while index < format.count, format[index] != "'" {
+                    guard position < text.count, text[position] == format[index] else { return nil }
+                    position += 1
+                    index += 1
+                }
+                index += 1
+            } else if symbol.properties.isAlphabetic {
+                while index < format.count, format[index] == symbol { index += 1 }
+                var digits = ""
+                while position < text.count, ("0"..."9").contains(text[position]) {
+                    digits.unicodeScalars.append(text[position])
+                    position += 1
+                }
+                let widths = symbol == "y" ? 4...4 : (symbol == "S" ? 1...7 : 1...2)
+                guard widths.contains(digits.count) else { return nil }
+                fields[symbol] = digits
+            } else {
+                guard position < text.count, text[position] == symbol else { return nil }
+                position += 1
+                index += 1
+            }
+        }
+        guard position == text.count, let year = fields["y"].flatMap({ Int($0) }),
+              let month = fields["M"].flatMap({ Int($0) }), let day = fields["d"].flatMap({ Int($0) }),
+              year >= 1, (1...12).contains(month) else { return nil }
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        let days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+        guard (1...days).contains(day) else { return nil }
+        guard let hour = fields["H"].flatMap({ Int($0) }) else {
+            return String(format: "'%04d%02d%02d'", year, month, day)
+        }
+        let minute = fields["m"].flatMap { Int($0) } ?? 0
+        let second = fields["s"].flatMap { Int($0) } ?? 0
+        guard hour < 24, minute < 60, second < 60 else { return nil }
+        var stamp = String(format: "%04d-%02d-%02dT%02d:%02d:%02d", year, month, day, hour, minute, second)
+        if let fraction = fields["S"] { stamp += "." + fraction }
+        return "'\(stamp)'"
     }
 
     private static func matches(_ value: String, patterns: [String]) -> Bool {
@@ -368,7 +453,10 @@ public struct FlatFileImporter: Sendable {
     /// An empty cell is NULL when the column allows it and an empty string for a text
     /// column; for a NOT NULL number or date there is nothing it could honestly mean
     /// (`''` converts to 0 or 1900-01-01, or fails with Msg 8114), so it is an error.
-    public static func literal(_ raw: String, sqlType: String, nullable: Bool) throws -> String {
+    ///
+    /// `dateFormat` is the column's pattern from `dateFormat(for:)`, tried before the others.
+    public static func literal(_ raw: String, sqlType: String, nullable: Bool,
+                               dateFormat: String? = nil) throws -> String {
         let value = raw.trimmingCharacters(in: .whitespaces)
         let lowered = sqlType.lowercased()
         let isText = ["char", "varchar", "nchar", "nvarchar", "text", "ntext", "sysname"]
@@ -394,6 +482,13 @@ public struct FlatFileImporter: Sendable {
             }
             return value
         }
+        // As written, a date is read by the login's DATEFORMAT, so 25/12/2024 failed on a
+        // us_english login (Msg 241) although inference had called the column a date.
+        if isDateType(lowered) {
+            for pattern in (dateFormat.map { [$0] } ?? []) + datePatterns + dateTimePatterns {
+                if let neutral = neutralDate(value, pattern: pattern) { return neutral }
+            }
+        }
         return SQLIdentifier.literal(value)
     }
 }
@@ -416,6 +511,10 @@ public enum CSVParser {
         var field = String.UnicodeScalarView()
         var row: [String] = []
         var inQuotes = false
+        // A line with nothing on it is not a record, though a quoted empty field ("") is. The
+        // blank line many files end with would otherwise import as a row of NULLs, or stop a
+        // NOT NULL column halfway through the file.
+        var lineHasQuote = false
 
         let scalars = Array(text.unicodeScalars)
         var index = 0
@@ -443,6 +542,7 @@ public enum CSVParser {
             switch scalar {
             case quote:
                 inQuotes = true
+                lineHasQuote = true
                 index += 1
             case separator:
                 row.append(String(field))
@@ -451,10 +551,13 @@ public enum CSVParser {
             case carriageReturn:
                 index += 1
             case newline:
-                row.append(String(field))
-                rows.append(row)
+                if !field.isEmpty || !row.isEmpty || lineHasQuote {
+                    row.append(String(field))
+                    rows.append(row)
+                }
                 field = String.UnicodeScalarView()
                 row = []
+                lineHasQuote = false
                 index += 1
                 if limit > 0 && rows.count >= limit { return rows }
             default:
@@ -463,7 +566,7 @@ public enum CSVParser {
             }
         }
 
-        if !field.isEmpty || !row.isEmpty {
+        if !field.isEmpty || !row.isEmpty || lineHasQuote {
             row.append(String(field))
             rows.append(row)
         }

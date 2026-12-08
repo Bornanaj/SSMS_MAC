@@ -152,8 +152,11 @@ struct ReportsSheet: View {
     private var exportDocument: ResultsCSVDocument {
         guard let result else { return ResultsCSVDocument(text: "") }
         func escape(_ value: String) -> String {
-            let needsQuotes = value.contains(",") || value.contains("\"")
-                || value.contains("\n") || value.contains("\r")
+            // Unicode scalars, not Characters: "\r\n" is a single Character, so
+            // contains("\n") is false for it and the row would split unquoted.
+            let needsQuotes = value.unicodeScalars.contains {
+                $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r"
+            }
             guard needsQuotes else { return value }
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }

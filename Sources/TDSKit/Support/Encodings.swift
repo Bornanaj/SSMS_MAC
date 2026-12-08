@@ -137,6 +137,8 @@ public struct TDSCollation: Sendable, Hashable, Codable {
         case 0x44: return 1251 // Tatar
         case 0x4E: return 1252 // Marathi
         case 0x56: return 1252 // Galician
+        case 0x80: return 1256 // Uighur
+        case 0x8C: return 1256 // Dari
         case 0x04_00: return 1252
         default: return 1252
         }
@@ -153,7 +155,7 @@ public struct TDSCollation: Sendable, Hashable, Codable {
         87: 1250, 88: 1250, 89: 1250, 90: 1250, 91: 1250, 92: 1250, 93: 1250,
         94: 1250, 95: 1250, 96: 1250,
         104: 1251, 105: 1251, 106: 1251, 107: 1251, 108: 1251,
-        112: 1253, 113: 1253, 114: 1253, 120: 1253, 121: 1253, 124: 1253,
+        112: 1253, 113: 1253, 114: 1253, 120: 1253, 121: 1253, 122: 1253, 124: 1253,
         128: 1254, 129: 1254, 130: 1254,
         136: 1255, 137: 1255, 138: 1255,
         144: 1256, 145: 1256, 146: 1256,

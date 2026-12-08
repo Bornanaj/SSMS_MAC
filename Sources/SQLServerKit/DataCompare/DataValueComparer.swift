@@ -15,22 +15,28 @@ public struct DataValueComparer: Sendable {
     public struct TextRule: Sendable, Hashable {
         public var caseInsensitive: Bool
         public var accentInsensitive: Bool
+        /// A _BIN or _BIN2 collation, or "Force binary collation": text compares code point by
+        /// code point. Every other collation, case- and accent-sensitive ones included, treats
+        /// canonically equivalent text (é and e + U+0301) as equal, as Swift's String == does.
+        public var binary: Bool
 
-        public static let exact = TextRule(caseInsensitive: false, accentInsensitive: false)
+        public static let exact = TextRule(caseInsensitive: false, accentInsensitive: false, binary: true)
 
-        public init(caseInsensitive: Bool, accentInsensitive: Bool) {
+        public init(caseInsensitive: Bool, accentInsensitive: Bool, binary: Bool = false) {
             self.caseInsensitive = caseInsensitive
             self.accentInsensitive = accentInsensitive
+            self.binary = binary
         }
 
         public init(collation: String?) {
             let name = (collation ?? "").uppercased()
-            if name.isEmpty || name.contains("_BIN") {
+            if name.contains("_BIN") {
                 self = .exact
                 return
             }
             caseInsensitive = name.contains("_CI")
             accentInsensitive = name.contains("_AI")
+            binary = false
         }
     }
 
@@ -48,7 +54,9 @@ public struct DataValueComparer: Sendable {
         case (.null, .null): return true
         case (.null, _), (_, .null): return false
         case let (.string(x), .string(y)):
-            return normalizedText(x, rule: rule) == normalizedText(y, rule: rule)
+            let left = normalizedText(x, rule: rule)
+            let right = normalizedText(y, rule: rule)
+            return rule.binary ? left.unicodeScalars.elementsEqual(right.unicodeScalars) : left == right
         case let (.xml(x), .xml(y)), let (.xml(x), .string(y)), let (.string(x), .xml(y)):
             return x == y
         case let (.binary(x), .binary(y)):
@@ -100,6 +108,11 @@ public struct DataValueComparer: Sendable {
             var trimmed = text
             // The server's = ignores trailing spaces regardless of options.
             while trimmed.hasSuffix(" ") { trimmed.removeLast() }
+            if rule.binary {
+                // Dictionary keys compare as Strings, which would merge text a binary collation
+                // keeps apart (é and e + U+0301); spelled out as code points it stays apart.
+                return "c" + trimmed.unicodeScalars.map { String($0.value, radix: 16) }.joined(separator: ".")
+            }
             var folding: String.CompareOptions = []
             if rule.caseInsensitive { folding.insert(.caseInsensitive) }
             if rule.accentInsensitive { folding.insert(.diacriticInsensitive) }

@@ -136,7 +136,9 @@ public struct ErrorLogService: Sendable {
         let result = try await session.metadataQuery(sql, database: "master")
         if let failure = result.errors.first { throw failure }
         let rows = result.resultSets.first?.dictionaries() ?? []
-        return rows.prefix(max(1, limit)).enumerated().map { index, row in
+        // sp_readerrorlog returns the oldest line first, and the newest lines are the ones
+        // being looked for: past the limit, the oldest are dropped.
+        return rows.suffix(max(1, limit)).enumerated().map { index, row in
             ServerLogEntry(id: index,
                            loggedAt: row.string("LogDate"),
                            source: row.string("ProcessInfo"),

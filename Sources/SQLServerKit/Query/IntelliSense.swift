@@ -127,7 +127,7 @@ public struct IntelliSenseCatalog: Sendable {
                     && $0.schema.caseInsensitiveCompare(bareSchema) == .orderedSame
             }
         }
-        return tables.first { $0.name.caseInsensitiveCompare(bare) == .orderedSame }
+        return IntelliSenseCatalog.unqualified(bare, in: tables)
     }
 
     public func routine(named name: String, schema: String?) -> IntelliSenseObject? {
@@ -139,7 +139,17 @@ public struct IntelliSenseCatalog: Sendable {
                     && $0.schema.caseInsensitiveCompare(bareSchema) == .orderedSame
             }
         }
-        return routines.first { $0.name.caseInsensitiveCompare(bare) == .orderedSame }
+        return IntelliSenseCatalog.unqualified(bare, in: routines)
+    }
+
+    /// What a name without a schema binds to. SQL Server looks in the default schema,
+    /// dbo, so a dbo object wins over a same-named one in a schema that merely sorts
+    /// first (archive.Orders before dbo.Orders).
+    private static func unqualified(_ name: String,
+                                    in objects: [IntelliSenseObject]) -> IntelliSenseObject? {
+        let matches = objects.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        return matches.first { $0.schema.caseInsensitiveCompare("dbo") == .orderedSame }
+            ?? matches.first
     }
 
     static func unquote(_ value: String) -> String {
@@ -411,7 +421,7 @@ public actor IntelliSenseProvider {
     @discardableResult
     public func loadColumns(_ object: ObjectReference, database: String) async -> Bool {
         let key = database.lowercased()
-        guard var catalog = catalogs[key],
+        guard let catalog = catalogs[key],
               let index = catalog.tables.firstIndex(where: {
                   $0.name.caseInsensitiveCompare(object.name) == .orderedSame
                       && $0.schema.caseInsensitiveCompare(object.schema) == .orderedSame
@@ -670,7 +680,7 @@ struct IntelliSenseContext {
         let isPartialWord = current.start + current.length == offset
             && (current.kind == .identifier || current.kind == .keyword
                 || current.kind == .dataType || current.kind == .builtInFunction
-                || current.kind == .tempTable)
+                || current.kind == .tempTable || isUnclosedQuotedName(current))
         // When the caret sits at the end of a word, the meaningful keyword is the one before it.
         let anchorIndex = isPartialWord ? caretIndex - 1 : caretIndex
         guard anchorIndex >= 0 else {
@@ -723,6 +733,17 @@ struct IntelliSenseContext {
             context.kind = .general
         }
         return context
+    }
+
+    /// A bracketed or double-quoted name the user has not closed yet, as in `c.[Fu`.
+    /// The lexer runs it to the end of the script, so at the caret it is the word being
+    /// typed, not a finished name. A doubled closing quote is an escaped one, so only
+    /// an odd run of them at the end closes the name.
+    private static func isUnclosedQuotedName(_ token: TSQLToken) -> Bool {
+        guard token.kind == .quotedIdentifier, let opening = token.text.first else { return false }
+        let closing: Character = opening == "[" ? "]" : "\""
+        let closers = token.text.dropFirst().reversed().prefix { $0 == closing }.count
+        return closers % 2 == 0
     }
 
     /// Walk back from an AND to see whether it continues an ON clause rather than a WHERE.
@@ -779,12 +800,19 @@ struct IntelliSenseContext {
                 if start < range.upperBound, tokens[start].kind == .punctuation,
                    tokens[start].text == "." {
                     start += 1
+                    // db..table leaves the schema out: the second dot is an empty part.
+                    while start < range.upperBound, tokens[start].kind == .punctuation,
+                          tokens[start].text == "." {
+                        parts.append("")
+                        start += 1
+                    }
                     continue
                 }
                 break
             }
-            guard let name = parts.last else { return nil }
-            let schema = parts.count >= 2 ? parts[parts.count - 2] : nil
+            guard let name = parts.last, !name.isEmpty else { return nil }
+            let schema = parts.count >= 2 && !parts[parts.count - 2].isEmpty
+                ? parts[parts.count - 2] : nil
             let database = parts.count >= 3 ? parts[parts.count - 3] : nil
             return (database.map(IntelliSenseCatalog.unquote), schema.map(IntelliSenseCatalog.unquote),
                     IntelliSenseCatalog.unquote(name))
@@ -814,30 +842,11 @@ struct IntelliSenseContext {
             definitions.last { $0.name.caseInsensitiveCompare(name) == .orderedSame }
         }
 
-        while index < range.upperBound {
-            let token = tokens[index]
-            if token.kind == .punctuation {
-                if token.text == "(" { path.append(index) } else if token.text == ")" { _ = path.popLast() }
-                index += 1
-                continue
-            }
-            let upper = token.text.uppercased()
-            guard token.kind == .keyword || token.kind == .identifier,
-                  sourceKeywords.contains(upper) else {
-                index += 1
-                continue
-            }
-            if upper == "INTO" {
-                // INSERT INTO and MERGE INTO name a source; SELECT … INTO names a result.
-                let previous = index > range.lowerBound ? tokens[index - 1].text.uppercased() : ""
-                guard previous == "INSERT" || previous == "MERGE" else { index += 1; continue }
-            }
-            index += 1
-            let referencePath = path
-
+        /// One table source at `start`, which is left past its name, arguments and alias.
+        func readSource(_ start: inout Int, path referencePath: [Int]) {
             // A derived table: FROM (SELECT …) [AS] alias [(columns)]. Its own sources
             // are parsed by the loop as it walks into the group, with their deeper path.
-            if let body = LocalSources.group(openingAt: index, in: tokens, limit: range.upperBound) {
+            if let body = LocalSources.group(openingAt: start, in: tokens, limit: range.upperBound) {
                 var cursor = body.upperBound
                 if let alias = readAlias(&cursor) {
                     var columnList: Range<Int>?
@@ -851,20 +860,63 @@ struct IntelliSenseContext {
                     sources.append(Source(schema: nil, table: alias, alias: alias,
                                           path: referencePath, local: local))
                 }
-                continue
+                return
             }
 
-            guard let reference = readName(&index) else { continue }
+            guard let reference = readName(&start) else { return }
             // A table-valued function: its arguments come before the alias.
-            if let arguments = LocalSources.group(openingAt: index, in: tokens,
+            if let arguments = LocalSources.group(openingAt: start, in: tokens,
                                                   limit: range.upperBound) {
-                index = arguments.upperBound
+                start = arguments.upperBound
             }
-            let alias = readAlias(&index)
+            let alias = readAlias(&start)
             var source = Source(database: reference.database, schema: reference.schema,
                                 table: reference.name, alias: alias, path: referencePath)
             if reference.schema == nil { source.local = definition(named: reference.name) }
             sources.append(source)
+        }
+
+        // The depths at which a FROM list is still open: `FROM a, b` names b too, and a
+        // subquery's own FROM inside the list must not close the outer one.
+        var openFromLists = Set<Int>()
+
+        while index < range.upperBound {
+            let token = tokens[index]
+            if token.kind == .punctuation {
+                if token.text == "(" {
+                    path.append(index)
+                } else if token.text == ")" {
+                    _ = path.popLast()
+                    openFromLists = openFromLists.filter { $0 <= path.count }
+                } else if token.text == ",", openFromLists.contains(path.count) {
+                    index += 1
+                    readSource(&index, path: path)
+                    continue
+                }
+                index += 1
+                continue
+            }
+            let upper = token.text.uppercased()
+            // A qualified name's last part is a name, even one spelled like a clause.
+            let afterDot = index > range.lowerBound && tokens[index - 1].kind == .punctuation
+                && tokens[index - 1].text == "."
+            if token.kind == .keyword || token.kind == .identifier, !afterDot,
+               fromListEnders.contains(upper) {
+                openFromLists.remove(path.count)
+            }
+            guard token.kind == .keyword || token.kind == .identifier,
+                  sourceKeywords.contains(upper) else {
+                index += 1
+                continue
+            }
+            if upper == "INTO" {
+                // INSERT INTO and MERGE INTO name a source; SELECT … INTO names a result.
+                let previous = index > range.lowerBound ? tokens[index - 1].text.uppercased() : ""
+                guard previous == "INSERT" || previous == "MERGE" else { index += 1; continue }
+            }
+            index += 1
+            if upper == "FROM" { openFromLists.insert(path.count) }
+            readSource(&index, path: path)
         }
 
         // UPDATE o … FROM sales.Orders o: the first "o" is that alias, not a table.
@@ -875,8 +927,17 @@ struct IntelliSenseContext {
         }
     }
 
+    /// MERGE names its target straight after the keyword (MERGE INTO still goes
+    /// through INTO), and USING names the source it merges from.
     private static let sourceKeywords: Set<String> = [
-        "FROM", "JOIN", "UPDATE", "DELETE", "APPLY", "INTO"
+        "FROM", "JOIN", "UPDATE", "DELETE", "APPLY", "INTO", "MERGE", "USING"
+    ]
+
+    /// Words that end a FROM list at its own depth; until one of them, a comma there
+    /// separates another table source.
+    private static let fromListEnders: Set<String> = [
+        "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "EXCEPT", "INTERSECT", "OPTION", "FOR",
+        "SELECT", "SET", "OUTPUT", "WINDOW"
     ]
 
     private static let clauseBoundaries: Set<String> = [

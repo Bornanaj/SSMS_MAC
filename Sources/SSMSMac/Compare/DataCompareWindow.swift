@@ -95,7 +95,8 @@ struct DataCompareWindow: View {
                 Label("Deploy", systemImage: "arrow.right.doc.on.clipboard")
             }
             .disabled(!model.hasDeployableDifferences || model.isBusy)
-            .help("Review, script and deploy the selected rows")
+            .help(model.differencesDeployed ? "These differences were deployed: refresh the comparison first"
+                  : "Review, script and deploy the selected rows")
             Menu {
                 ForEach(CompareReportFormat.allCases) { format in
                     Button(format.title) { model.exportReport(format) }

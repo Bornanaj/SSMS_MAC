@@ -67,8 +67,11 @@ public struct ScriptRunner: Sendable {
                        duration: Date().timeIntervalSince(started))
     }
 
-    static func summary(_ text: String) -> String {
-        let firstLine = text.split(separator: "\n").first.map(String.init) ?? ""
+    /// The batch's first line, for the progress text. Split on `isNewline`: Swift reads CRLF as
+    /// one Character, so `split(separator: "\n")` would miss a Windows line break and show the
+    /// whole batch.
+    public static func summary(_ text: String) -> String {
+        let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         return String(firstLine.trimmingCharacters(in: .whitespaces).prefix(120))
     }
 

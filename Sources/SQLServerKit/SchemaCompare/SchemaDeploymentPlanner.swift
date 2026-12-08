@@ -37,6 +37,9 @@ private struct PlanBuilder {
     var desired: [String: SchemaObject] = [:]
     /// Current state of every target object.
     var actual: [String: SchemaObject] = [:]
+    /// The target's statistics when the options ignore them: they are not compared, but they
+    /// still stop a column they cover from being altered or dropped.
+    var ignoredStatistics: [String: [StatisticsDefinition]] = [:]
     var desiredGraph: [String: Set<String>] = [:]
     var actualGraph: [String: Set<String>] = [:]
     /// matchKey -> keys of objects that reference it, in the target.
@@ -60,6 +63,9 @@ private struct PlanBuilder {
     var convertedKeys: [String: [Set<String>]] = [:]
     /// Differences in the deployment, keyed by deployment key.
     var deploying: [String: SchemaDifference] = [:]
+    /// A step creates, alters or drops a memory-optimized table, which SQL Server refuses inside
+    /// a user transaction (error 12331).
+    var touchesMemoryOptimized = false
 
     init(comparison: SchemaComparison, targetDatabaseName: String) {
         self.comparison = comparison
@@ -90,6 +96,9 @@ private struct PlanBuilder {
         var actualObjects: [String: SchemaObject] = [:]
         for object in comparison.target.objects {
             actualObjects[object.key.matchKey] = targetNormalizer.prepared(object)
+            if comparison.options.ignoreStatistics, object.type == .table, !object.statistics.isEmpty {
+                ignoredStatistics[object.key.matchKey] = object.statistics
+            }
         }
         desired = desiredObjects
         actual = actualObjects
@@ -190,6 +199,9 @@ private struct PlanBuilder {
                 planRename(from: target, to: source)
             }
             var renamedTarget = target
+            if let statistics = ignoredStatistics[target.key.matchKey] {
+                renamedTarget.statistics = statistics
+            }
             renamedTarget.schema = source.schema
             renamedTarget.name = source.name
             planAlter(source, renamedTarget, originalTarget: target, difference: difference, isDependency: isDependency)
@@ -509,11 +521,11 @@ private struct PlanBuilder {
         // Anything built on the columns has to let go of them while they change type.
         for column in definition.columns where names.contains(column.name.lowercased()) {
             if let constraint = column.defaultConstraint {
-                off.append(writer.dropConstraintStatement(name: constraint.name, table: target))
+                off.append(writer.dropDefaultStatement(constraint, column: column.name, table: target))
             }
         }
         for check in definition.checkConstraints where tablePlanner.references(check.definition, names) {
-            off.append(writer.dropConstraintStatement(name: check.name, table: target))
+            off.append(writer.dropCheckStatement(check, table: target))
             on.append(contentsOf: writer.checkConstraintBatches(check, table: target))
         }
         var keySets: [Set<String>] = []
@@ -527,7 +539,7 @@ private struct PlanBuilder {
         for key in definition.uniqueConstraints + [definition.primaryKey].compactMap({ $0 }) {
             let used = Set(key.columns.map { $0.name.lowercased() })
             guard !used.isDisjoint(with: names) else { continue }
-            off.append(writer.dropConstraintStatement(name: key.name, table: target))
+            off.append(writer.dropKeyStatement(key, table: target))
             on.insert(writer.addKeyConstraintStatement(key, table: target), at: 0)
             keySets.append(used)
         }
@@ -609,9 +621,10 @@ private struct PlanBuilder {
                 if keep {
                     kept.insert(identity)
                 } else {
+                    if object.table?.isMemoryOptimized == true { noteMemoryOptimized(object) }
                     addStep(.dropForeignKeys, key: nil,
                             title: "Dropping foreign key \(SQLIdentifier.quote(key.name)) from \(object.quotedName)",
-                            batches: [writer.dropConstraintStatement(name: key.name, table: object.quotedName)])
+                            batches: [writer.dropForeignKeyStatement(key, table: object.quotedName)])
                 }
             }
         }
@@ -684,7 +697,8 @@ private struct PlanBuilder {
 
     private func guardCreate(_ batch: String, object: SchemaObject) -> String {
         let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.uppercased().hasPrefix("CREATE") else { return batch }
+        // A module's definition may start with the header comments written before CREATE.
+        guard TSQLLexer().significantTokens(trimmed).first?.text.uppercased() == "CREATE" else { return batch }
         let condition: String
         switch object.type {
         case .schema: condition = "SCHEMA_ID(\(SQLIdentifier.literal(object.name))) IS NULL"
@@ -896,10 +910,27 @@ private struct PlanBuilder {
                                   actualSide: Bool = false) {
         let nonEmpty = batches.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { return }
+        if phase.isTransactional, let key,
+           let table = [desired[key.matchKey], actual[key.matchKey]].compactMap({ $0 })
+            .first(where: { $0.table?.isMemoryOptimized == true }) {
+            noteMemoryOptimized(table)
+        }
         var step = DeploymentStep(phase: phase, key: key, title: title, batches: nonEmpty)
         step.sequence = sequence
         sequence += 1
         steps.append(step)
+    }
+
+    /// SQL Server cannot create, alter or drop a memory-optimized table inside a user transaction
+    /// (error 12331), so a deployment that does runs without one, as SSDT and Flyway require.
+    private mutating func noteMemoryOptimized(_ table: SchemaObject) {
+        guard !touchesMemoryOptimized else { return }
+        touchesMemoryOptimized = true
+        guard !options.doNotUseTransactions else { return }
+        warnings.append(DeploymentWarning(
+            severity: .medium, object: table.qualifiedName,
+            message: "Memory-optimized tables cannot be created, altered or dropped inside a transaction, so the "
+            + "deployment does not use one. If it fails part-way, the changes made before the failure stay."))
     }
 
     private func label(_ object: SchemaObject) -> String {
@@ -1054,13 +1085,20 @@ private struct PlanBuilder {
         } else if options.doNotUseTransactions {
             for step in transactional { out += emit(step, errorCheck: false) }
         } else {
+            // Memory-optimized table DDL cannot run in a transaction; the error checks still stop
+            // the script at the first failure.
+            let wrapped = !touchesMemoryOptimized
             out += "SET XACT_ABORT ON\n" + go
-            out += "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE\n" + go
-            out += "BEGIN TRANSACTION\n" + go
-            out += check
+            if wrapped {
+                out += "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE\n" + go
+                out += "BEGIN TRANSACTION\n" + go
+                out += check
+            }
             for step in transactional { out += emit(step, errorCheck: true) }
-            out += "COMMIT TRANSACTION\n" + go
-            out += check
+            if wrapped {
+                out += "COMMIT TRANSACTION\n" + go
+                out += check
+            }
             if !options.doNotAddErrorHandling {
                 // With NOEXEC on after a failure, the assignment never runs, so @Success stays
                 // NULL and the else branch reports it.

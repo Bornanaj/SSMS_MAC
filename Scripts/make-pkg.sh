@@ -28,6 +28,9 @@ fi
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
     "build/$APP_NAME/Contents/Info.plist")"
+# Admit only the Macs the binary has a slice for, so a single-architecture bundle (a
+# debug or UNIVERSAL=0 build) is refused by Installer where it would not open.
+HOST_ARCHS="$(lipo -archs "build/$APP_NAME/Contents/MacOS/SSMS for Mac" | tr ' ' ',')"
 STAGING="$ROOT/build/pkg-root"
 SCRIPTS="$ROOT/build/pkg-scripts"
 COMPONENT="$ROOT/build/component.pkg"
@@ -85,7 +88,7 @@ cat > "$DISTRIBUTION" <<XML
     <readme file="readme.html" mime-type="text/html"/>
     <license file="license.txt" mime-type="text/plain"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
-    <options customize="allow" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <options customize="allow" require-scripts="false" hostArchitectures="$HOST_ARCHS"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <volume-check>
         <allowed-os-versions>

@@ -296,9 +296,10 @@ func runCompletionTests(_ t: TestRunner) {
 
     t.suite("completion in context") {
         // A table reference takes an alias; the same table in a WHERE clause does not.
+        // Orders lives in sales, and a bare name would look for it in dbo.
         let fromClause = at("SELECT * FROM |")
         let orders = fromClause.items.first { $0.label == "Orders" }
-        t.expect(orders?.insertText.hasPrefix("Orders AS ") == true,
+        t.expect(orders?.insertText.hasPrefix("sales.Orders AS ") == true,
                  "FROM inserts the alias too", orders?.insertText ?? "none")
         let whereClause = at("SELECT * FROM sales.Orders AS o WHERE |")
         let inWhere = whereClause.items.first { $0.label == "Orders" }

@@ -422,6 +422,8 @@ struct MultiServerQuerySheet: View {
             do {
                 let session = try await SQLServerSession.connect(profile: profile,
                                                                  password: password)
+                // Closed on every path, a batch that fails part way included.
+                defer { Task { await session.close() } }
                 let info = await session.serverInfo
                 if !info.serverName.isEmpty {
                     // Learn the engine's own name, so the saved connection stops being
@@ -430,20 +432,13 @@ struct MultiServerQuerySheet: View {
                     outcome.serverName = info.serverName
                 }
                 let connection = try await session.openConnection()
-                let result = try await connection.query(script)
-                try? await connection.close()
-                await session.close()
+                defer { Task { try? await connection.close() } }
+                let ran = try await Self.runBatches(script, on: connection)
 
-                if let set = result.resultSets.first {
-                    let converted = ServerReports.convert(set)
-                    outcome.columns = converted.columns
-                    outcome.rows = converted.rows
-                }
-                outcome.succeeded = true
-                outcome.message = result.errors.isEmpty
-                    ? "\(outcome.rows.count) rows"
-                    : result.errors[0].text
-                if !result.errors.isEmpty { outcome.succeeded = false }
+                outcome.columns = ran.columns
+                outcome.rows = ran.rows
+                outcome.succeeded = ran.firstError == nil
+                outcome.message = ran.firstError ?? "\(outcome.rows.count) rows"
             } catch {
                 outcome.succeeded = false
                 outcome.message = String(describing: error)
@@ -456,5 +451,29 @@ struct MultiServerQuerySheet: View {
 
         let ok = outcomes.filter(\.succeeded).count
         status = "\(ok) of \(outcomes.count) servers succeeded."
+    }
+
+    /// Runs `script` the way a query window does: batch by batch, split on GO, and a
+    /// batch n times for GO n. Sent whole, the GO reached every server as a syntax
+    /// error. As in a query window a failed batch does not stop the ones after it; the
+    /// first error is what the server's row reports, and the grid shows the first
+    /// result set that came back.
+    static func runBatches(_ script: String, on connection: TDSConnection) async throws
+        -> (columns: [String], rows: [[String]], firstError: String?) {
+        var columns: [String] = []
+        var rows: [[String]] = []
+        var firstError: String?
+        for batch in BatchSplitter.split(script) where !batch.isEmpty {
+            for _ in 0..<max(1, batch.repeatCount) {
+                let result = try await connection.query(batch.text)
+                if firstError == nil { firstError = result.errors.first?.text }
+                if columns.isEmpty, let set = result.resultSets.first {
+                    let converted = ServerReports.convert(set)
+                    columns = converted.columns
+                    rows = converted.rows
+                }
+            }
+        }
+        return (columns, rows, firstError)
     }
 }

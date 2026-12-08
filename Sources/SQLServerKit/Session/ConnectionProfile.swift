@@ -176,7 +176,9 @@ public struct ConnectionProfile: Codable, Identifiable, Hashable, Sendable {
         return TDSConfiguration(
             host: parsed.host,
             port: parsed.port ?? 1433,
-            instanceName: parsed.instance,
+            // A port typed after the instance (`host\INST,1433`) is where it listens, so the
+            // SQL Browser is not asked; TDSKit can only tell 1433 from no port at all here.
+            instanceName: parsed.port == nil ? parsed.instance : nil,
             database: overrideDatabase ?? database,
             authentication: auth,
             encryption: encryption,

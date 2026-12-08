@@ -26,7 +26,8 @@ struct DataEditorSheet: View {
     @State private var whereClause = ""
     @State private var pendingScript: String?
 
-    private let rowLimit = 200
+    /// Settings ▸ "Rows loaded by the data editor".
+    private var rowLimit: Int { Self.rowLimit(setting: AppSettings.shared.editTopRows) }
     /// The delete button and the error marker in front of every row.
     private let gutterWidth: CGFloat = 52
 
@@ -189,6 +190,10 @@ struct DataEditorSheet: View {
                 .frame(width: columnWidth(column), alignment: .leading)
                 .disabled(column.isReadOnly && !row.wrappedValue.isNew)
                 .foregroundStyle(column.isReadOnly ? Color.secondary : Color.primary)
+                // Text the last Save could not convert to the column's type.
+                .background(row.wrappedValue.invalidCells[column.index] == nil
+                            ? Color.clear : Color.red.opacity(0.3))
+                .help(row.wrappedValue.invalidCells[column.index] ?? "")
             }
         }
         .frame(height: 22)
@@ -239,6 +244,11 @@ struct DataEditorSheet: View {
 
     // MARK: - Data
 
+    /// The setting, but never fewer than one row.
+    static func rowLimit(setting: Int) -> Int {
+        max(1, setting)
+    }
+
     private func load() async {
         isBusy = true
         defer { isBusy = false }
@@ -273,8 +283,12 @@ struct DataEditorSheet: View {
         (rows.map(\.id).max() ?? -1) + 1
     }
 
-    private func buildChanges() -> [(rowID: Int, change: TableDataEditor.RowChange)] {
+    /// The changes to send, and by row id the cells whose text cannot be converted to their
+    /// column's type. A row with such a cell is left out of the changes.
+    private func buildChanges() -> (changes: [(rowID: Int, change: TableDataEditor.RowChange)],
+                                    invalid: [Int: [Int: String]]) {
         var changes: [(rowID: Int, change: TableDataEditor.RowChange)] = []
+        var invalid: [Int: [Int: String]] = [:]
         for row in rows {
             if row.isDeleted && !row.isNew {
                 changes.append((row.id, .init(kind: .delete, rowIndex: row.id,
@@ -282,20 +296,45 @@ struct DataEditorSheet: View {
                                               newValues: [:])))
                 continue
             }
+            guard (row.isNew && !row.isDeleted) || row.isDirty else { continue }
+            let edited = editedDictionary(row)
+            guard edited.invalid.isEmpty else {
+                invalid[row.id] = edited.invalid
+                continue
+            }
             if row.isNew && !row.isDeleted {
                 // Only what was typed is sent; identity, default and computed columns
                 // are the server's to fill in.
                 changes.append((row.id, .init(kind: .insert, rowIndex: row.id, originalValues: [:],
-                                              newValues: editedDictionary(row))))
-                continue
-            }
-            if row.isDirty {
+                                              newValues: edited.values)))
+            } else {
                 changes.append((row.id, .init(kind: .update, rowIndex: row.id,
                                               originalValues: dictionary(row.original),
-                                              newValues: editedDictionary(row))))
+                                              newValues: edited.values)))
             }
         }
-        return changes
+        return (changes, invalid)
+    }
+
+    /// Marks the cells that cannot be converted and says why, so nothing is saved until
+    /// they are corrected; a value the user did not type is never written in their place.
+    /// False when there are any.
+    private func acceptsInput(_ invalid: [Int: [Int: String]]) -> Bool {
+        guard !invalid.isEmpty else { return true }
+        var first: String?
+        for index in rows.indices {
+            guard let cells = invalid[rows[index].id] else { continue }
+            rows[index].invalidCells = cells
+            if first == nil, let column = cells.keys.min(), let reason = cells[column] {
+                let name = columns.first { $0.index == column }?.name ?? ""
+                first = "\(name): \(reason)"
+            }
+        }
+        let count = invalid.values.reduce(0) { $0 + $1.count }
+        statusText = "\(count) cell\(count == 1 ? "" : "s") cannot be saved as typed. "
+            + (first ?? "")
+        isError = true
+        return false
     }
 
     private func dictionary(_ values: [TDSValue]) -> [String: TDSValue] {
@@ -308,16 +347,24 @@ struct DataEditorSheet: View {
 
     /// The cells the user changed, and nothing else. Re-coercing every column of a
     /// dirty row turned an untouched empty Notes cell into NULL and an untouched
-    /// datetime into a string, and both then went into the UPDATE.
-    private func editedDictionary(_ row: EditableRow) -> [String: TDSValue] {
+    /// datetime into a string, and both then went into the UPDATE. A cell whose text
+    /// cannot be converted comes back in `invalid`, by column index, with the reason.
+    private func editedDictionary(_ row: EditableRow) -> (values: [String: TDSValue],
+                                                          invalid: [Int: String]) {
         var result: [String: TDSValue] = [:]
+        var invalid: [Int: String] = [:]
         for column in columns where row.editedColumns.contains(column.index) {
             guard column.index < row.values.count else { continue }
             if column.isReadOnly && !row.isNew { continue }
-            result[column.name] = ValueCoercion.value(from: row.values[column.index], column: column,
-                                                      wasNull: row.isNull[safe: column.index] ?? true)
+            do {
+                result[column.name] = try ValueCoercion.value(
+                    from: row.values[column.index], column: column,
+                    wasNull: row.isNull[safe: column.index] ?? true)
+            } catch {
+                invalid[column.index] = String(describing: error)
+            }
         }
-        return result
+        return (result, invalid)
     }
 
     /// One transaction per row, exactly as Apply runs them.
@@ -329,8 +376,10 @@ struct DataEditorSheet: View {
     }
 
     private func previewScript() {
+        let built = buildChanges()
+        guard acceptsInput(built.invalid) else { return }
         do {
-            let script = try script(for: buildChanges())
+            let script = try script(for: built.changes)
             guard !script.isEmpty else {
                 statusText = "Nothing to save."
                 return
@@ -344,7 +393,9 @@ struct DataEditorSheet: View {
 
     private func applyChanges() {
         guard let editor else { return }
-        let changes = buildChanges()
+        let built = buildChanges()
+        guard acceptsInput(built.invalid) else { return }
+        let changes = built.changes
         guard !changes.isEmpty else { return }
         isBusy = true
         Task {
@@ -433,6 +484,9 @@ struct EditableRow: Identifiable {
     var editedColumns: Set<Int> = []
     /// What the server said when it rejected the row on the last Save.
     var error: String?
+    /// Cells whose text the last Save could not convert to the column's type, by column
+    /// index, with the reason. Editing a cell clears its mark.
+    var invalidCells: [Int: String] = [:]
 
     init(id: Int, original: [TDSValue], isNew: Bool = false) {
         self.id = id
@@ -448,6 +502,7 @@ struct EditableRow: Identifiable {
     mutating func setText(_ text: String, column: Int) {
         guard values.indices.contains(column) else { return }
         values[column] = text
+        invalidCells[column] = nil
         if text == (originalText[safe: column] ?? "") {
             editedColumns.remove(column)
         } else {
@@ -456,9 +511,18 @@ struct EditableRow: Identifiable {
     }
 }
 
-/// Turns the text typed in a grid cell back into a typed value.
+/// Turns the text typed in a grid cell back into a typed value. Text that cannot be read
+/// as the column's type is refused with the reason rather than stored as something else:
+/// a bit used to take anything but 1, true or yes as 0, a float anything unreadable as 0,
+/// and binary dropped an odd last digit.
 enum ValueCoercion {
-    static func value(from text: String, column: TDSColumn, wasNull: Bool) -> TDSValue {
+
+    /// Why a cell's text cannot be stored in its column.
+    struct InvalidValue: Error, CustomStringConvertible {
+        var description: String
+    }
+
+    static func value(from text: String, column: TDSColumn, wasNull: Bool) throws -> TDSValue {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         let type = column.typeInfo.dataType
         if trimmed.isEmpty {
@@ -474,6 +538,12 @@ enum ValueCoercion {
         if type.isBinary {
             var hex = trimmed
             if hex.lowercased().hasPrefix("0x") { hex.removeFirst(2) }
+            guard hex.count % 2 == 0,
+                  hex.unicodeScalars.allSatisfy({ "0123456789abcdefABCDEF".unicodeScalars.contains($0) })
+            else {
+                throw InvalidValue(description: "'\(trimmed)' is not binary. Type 0x and pairs of "
+                                   + "hex digits.")
+            }
             var bytes: [UInt8] = []
             var index = hex.startIndex
             while index < hex.endIndex, let next = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) {
@@ -485,21 +555,56 @@ enum ValueCoercion {
         }
         if type == .uniqueIdentifier, let uuid = UUID(uuidString: trimmed) { return .uuid(uuid) }
         if type == .bit || type == .bitN {
-            let truthy = ["1", "true", "yes"].contains(trimmed.lowercased())
-            return .bool(truthy)
+            // As SQL Server reads text as a bit: true, false, or a whole number, any but
+            // zero being 1.
+            switch trimmed.lowercased() {
+            case "true": return .bool(true)
+            case "false": return .bool(false)
+            default:
+                guard matches(trimmed, "^[+-]?[0-9]+$") else {
+                    throw InvalidValue(description: "'\(trimmed)' is not a bit. Type 0, 1, true or "
+                                       + "false.")
+                }
+                return .bool(trimmed.contains { $0 != "0" && $0 != "+" && $0 != "-" })
+            }
+        }
+        if type == .dateTime || type == .smallDateTime || type == .dateTimeN {
+            guard let iso = isoDateTime(trimmed) else {
+                throw InvalidValue(description: "'\(trimmed)' is not a date and time. Type "
+                                   + "yyyy-mm-dd, optionally followed by hh:mi:ss.")
+            }
+            return .string(iso)
         }
         if type.isTemporal {
-            // Hand the literal to the server rather than guessing a calendar here.
+            // date, time, datetime2 and datetimeoffset read yyyy-mm-dd the same way under
+            // every language, so the literal goes to the server as typed.
             return .string(trimmed)
         }
+        let number = "^[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)"
+        let notANumber = InvalidValue(description: "'\(trimmed)' is not a number. Type digits, "
+                                      + "with a dot for the decimal point.")
         switch type {
+        case .tinyInt, .smallInt, .int, .bigInt, .intN:
+            // 1.5 would go out as a numeric literal, which an int column truncates to 1.
+            guard let intValue = Int64(trimmed) else {
+                throw InvalidValue(description: "'\(trimmed)' is not a whole number.")
+            }
+            return .int(intValue)
         case .real:
-            return .float(Float(trimmed) ?? 0)
+            guard matches(trimmed, number + "([eE][+-]?[0-9]+)?$"),
+                  let value = Float(trimmed), value.isFinite else { throw notANumber }
+            return .float(value)
         case .float, .floatN:
-            return .double(Double(trimmed) ?? 0)
+            guard matches(trimmed, number + "([eE][+-]?[0-9]+)?$"),
+                  let value = Double(trimmed), value.isFinite else { throw notANumber }
+            return .double(value)
         case .money, .smallMoney, .moneyN, .decimalN, .numericN, .decimalLegacy, .numericLegacy:
+            // The digits go into the statement as a literal, so anything else in them
+            // would be evaluated: 1-1 stored 0.
+            guard matches(trimmed, number + "$") else { throw notANumber }
             let negative = trimmed.hasPrefix("-")
-            let body = negative ? String(trimmed.dropFirst()) : trimmed
+            let body = trimmed.hasPrefix("-") || trimmed.hasPrefix("+")
+                ? String(trimmed.dropFirst()) : trimmed
             let parts = body.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
             let digits = parts.joined()
             let scale = parts.count > 1 ? parts[1].count : 0
@@ -509,6 +614,42 @@ enum ValueCoercion {
             if let doubleValue = Double(trimmed) { return .double(doubleValue) }
             return .string(trimmed)
         }
+    }
+
+    /// datetime and smalldatetime read `yyyy-mm-dd hh:mi:ss` by the login's DATEFORMAT, so a
+    /// British or German login stored the 3rd of April for 2024-03-04. The T form is read
+    /// the same way under every language, so the value typed goes out in it. nil unless
+    /// the text is `yyyy-mm-dd` or `yyyymmdd`, optionally followed by a space or T and
+    /// `hh:mi`, `hh:mi:ss` or `hh:mi:ss.fff`, and names a real date and time.
+    static func isoDateTime(_ text: String) -> String? {
+        let pattern = "^([0-9]{4})(-?)([0-9]{2})\\2([0-9]{2})"
+            + "(?:[ T]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\\.([0-9]{1,3}))?)?)?$"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
+        else { return nil }
+        func group(_ index: Int) -> String? {
+            Range(match.range(at: index), in: text).map { String(text[$0]) }
+        }
+        guard let year = group(1).flatMap({ Int($0) }), let month = group(3).flatMap({ Int($0) }),
+              let day = group(4).flatMap({ Int($0) }) else { return nil }
+        let hour = group(5).flatMap { Int($0) } ?? 0
+        let minute = group(6).flatMap { Int($0) } ?? 0
+        let second = group(7).flatMap { Int($0) } ?? 0
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        let days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        guard (1...12).contains(month), (1...days[month - 1]).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second)
+        else { return nil }
+        var iso = String(format: "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld",
+                         year, month, day, hour, minute, second)
+        if let fraction = group(8) { iso += "." + fraction }
+        return iso
+    }
+
+    /// The patterns spell digits `[0-9]`: `\d` would also take Persian and Arabic-Indic
+    /// digits, which neither Swift's number parsers nor SQL Server read as numbers.
+    private static func matches(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: .regularExpression) != nil
     }
 }
 

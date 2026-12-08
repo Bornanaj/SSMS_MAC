@@ -18,7 +18,9 @@ public struct QuerySetOptions: Codable, Hashable, Sendable {
 
     public init() {}
 
-    /// The SET block SSMS emits before running a script.
+    /// The SET block SSMS emits before running a script. LOCK_TIMEOUT and ROWCOUNT are
+    /// sent even at their defaults: they are session settings, and a tab keeps its
+    /// connection, so a limit set for an earlier run would otherwise stay in force.
     public var script: String {
         var lines: [String] = []
         func flag(_ name: String, _ value: Bool) { lines.append("SET \(name) \(value ? "ON" : "OFF");") }
@@ -32,9 +34,9 @@ public struct QuerySetOptions: Codable, Hashable, Sendable {
         flag("XACT_ABORT", xactAbort)
         flag("NOCOUNT", nocount)
         lines.append("SET TRANSACTION ISOLATION LEVEL \(transactionIsolationLevel);")
-        if lockTimeoutMilliseconds >= 0 { lines.append("SET LOCK_TIMEOUT \(lockTimeoutMilliseconds);") }
+        lines.append("SET LOCK_TIMEOUT \(max(-1, lockTimeoutMilliseconds));")
         lines.append("SET DEADLOCK_PRIORITY \(deadlockPriority);")
-        if rowCountLimit > 0 { lines.append("SET ROWCOUNT \(rowCountLimit);") }
+        lines.append("SET ROWCOUNT \(max(0, rowCountLimit));")
         return lines.joined(separator: "\n")
     }
 }

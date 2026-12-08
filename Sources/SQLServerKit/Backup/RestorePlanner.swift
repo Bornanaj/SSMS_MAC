@@ -278,6 +278,12 @@ public struct RestorePlanner: Sendable {
             }
             add(.restore, "Restore \(set.typeTitle.lowercased()) backup of \(ServerTime.display(set.finished ?? Date()))", sql)
         }
+        // Closing the connections leaves the database single-user, and a tail backed up after that
+        // carries the setting into the restored database, so everyone is let back in afterwards.
+        if destinationExists && options.killConnections && options.recoveryState == .operational
+            && !options.restrictedUser {
+            add(.restore, "Allow connections again", "ALTER DATABASE \(target) SET MULTI_USER;")
+        }
 
         let usable = options.recoveryState != .nonOperational
         if usable && options.orphanCheck {

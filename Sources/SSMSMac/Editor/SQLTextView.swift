@@ -28,7 +28,16 @@ final class SQLTextView: NSTextView {
     /// the request that is waiting for it. Without it the popup would be decided
     /// against a cache that is one keystroke old and simply never appear.
     private var pendingCompletionForce: Bool?
+    /// Where the word the list, or the request or timer for it, was made for starts.
+    /// Typing keeps the caret in that word; a caret that leaves it closes the list.
+    private var completionAnchor: Int?
     let completionPanel = CompletionPanelController()
+
+    /// What a completion's word is made of. Persian writes a zero-width non-joiner
+    /// inside words (مشتری‌ها), and the lexer already reads it, and the joiner, as part
+    /// of a name; a word that stopped there completed only its last piece.
+    private static let wordCharacters = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: "_@#$\u{200C}\u{200D}"))
 
     /// 1-based lines the user has bookmarked, mirrored into the gutter and the tab.
     var bookmarks: Set<Int> = [] {
@@ -59,6 +68,15 @@ final class SQLTextView: NSTextView {
         if window != nil { onEffectiveAppearanceChange?() }
     }
 
+    /// Swapping the scroll view's document view (another tab, Command-N) and taking
+    /// the editor out of the window (its tab closed) never send resignFirstResponder,
+    /// so the list stayed over whatever replaced this editor, for good once the tab
+    /// was gone.
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        dismissCompletions()
+    }
+
     /// Applies colours to everything the text view draws itself, including the
     /// attributes newly typed characters inherit.
     func applyPalette(_ palette: Theme.SyntaxPalette, font: NSFont) {
@@ -76,7 +94,7 @@ final class SQLTextView: NSTextView {
     // MARK: - Key handling
 
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.bindingFlags
 
         // While the list is up it owns the navigation keys, and nothing else.
         if completionPanel.isVisible,
@@ -152,8 +170,7 @@ final class SQLTextView: NSTextView {
 
         guard let characters = event.charactersIgnoringModifiers,
               let scalar = characters.unicodeScalars.first else { return }
-        let wordCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_@#$"))
-        let isWordCharacter = wordCharacters.contains(scalar)
+        let isWordCharacter = SQLTextView.wordCharacters.contains(scalar)
         let isDot = scalar == "."
 
         guard isWordCharacter || isDot else {
@@ -176,6 +193,7 @@ final class SQLTextView: NSTextView {
         if !isDot && rangeForUserCompletion.length < 1 { return }
 
         completionTimer?.invalidate()
+        completionAnchor = rangeForUserCompletion.location
         completionTimer = Timer.scheduledTimer(withTimeInterval: isDot ? 0.05 : 0.25,
                                                repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -220,16 +238,24 @@ final class SQLTextView: NSTextView {
         completionPanel.hide()
     }
 
+    /// Closes the list and drops the request and the timer that would reopen it.
+    private func dismissCompletions() {
+        completionTimer?.invalidate()
+        completionTimer = nil
+        pendingCompletionForce = nil
+        completionAnchor = nil
+        completionPanel.hide()
+    }
+
     override var rangeForUserCompletion: NSRange {
         let text = string as NSString
         let caret = selectedRange().location
         guard caret <= text.length else { return NSRange(location: caret, length: 0) }
         var start = caret
-        let wordCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_@#$"))
         while start > 0 {
             let range = NSRange(location: start - 1, length: 1)
             guard let scalar = text.substring(with: range).unicodeScalars.first,
-                  wordCharacters.contains(scalar) else { break }
+                  SQLTextView.wordCharacters.contains(scalar) else { break }
             start -= 1
         }
         return NSRange(location: start, length: caret - start)
@@ -246,6 +272,7 @@ final class SQLTextView: NSTextView {
     func showCompletions(force: Bool, isRefresh: Bool = false) {
         guard let delegate = sqlDelegate else { return }
         let range = rangeForUserCompletion
+        completionAnchor = range.location
         let prefix = (string as NSString).substring(with: range)
         if !force && prefix.isEmpty && !isDirectlyAfterDot() && !completionPanel.isVisible {
             completionPanel.hide()
@@ -309,12 +336,44 @@ final class SQLTextView: NSTextView {
             return
         }
         completionPanel.hide()
-        let range = rangeForUserCompletion
-        guard shouldChangeText(in: range, replacementString: item.insertText) else { return }
-        textStorage?.replaceCharacters(in: range, with: item.insertText)
+        var range = rangeForUserCompletion
+        var insertText = item.insertText
+        // After "[" the word is the start of a delimited identifier. A name the engine
+        // brackets doubled that bracket ("[[Order Details]") and a regular one left it
+        // open ("[Orders"), so the bracket, and a closing one at the caret, are
+        // replaced too and the name goes in bracketed.
+        let text = string as NSString
+        if range.location > 0, text.character(at: range.location - 1) == 0x5B, // [
+           let bracketed = SQLTextView.bracketedInsertText(for: item) {
+            range = NSRange(location: range.location - 1, length: range.length + 1)
+            if NSMaxRange(range) < text.length, text.character(at: NSMaxRange(range)) == 0x5D { // ]
+                range.length += 1
+            }
+            insertText = bracketed
+        }
+        guard shouldChangeText(in: range, replacementString: insertText) else { return }
+        textStorage?.replaceCharacters(in: range, with: insertText)
         didChangeText()
-        let caret = range.location + (item.insertText as NSString).length
+        let caret = range.location + (insertText as NSString).length
         setSelectedRange(NSRange(location: caret, length: 0))
+    }
+
+    /// `item`'s text with its name in brackets, keeping whatever follows the name (a
+    /// table's " AS o"), or nil for an item that is not a name: a keyword, a variable,
+    /// a data type or a snippet is left as it was.
+    private static func bracketedInsertText(for item: CompletionItem) -> String? {
+        if item.insertText.hasPrefix("[") { return item.insertText }
+        let names: Set<CompletionItem.Kind> = [.table, .view, .column, .procedure, .function,
+                                               .schema, .database, .alias]
+        guard names.contains(item.kind) else { return nil }
+        guard item.insertText.hasPrefix(item.label) else {
+            // A table outside dbo comes schema-qualified ("sales.Orders AS o"). It is a
+            // complete name already, so it replaces the bracket as written: bracketing
+            // all of it would make one name of "sales.Orders", and leaving the "[" would
+            // open a name that never closes.
+            return item.insertText
+        }
+        return SQLIdentifier.quote(item.label) + item.insertText.dropFirst(item.label.count)
     }
 
     /// Screen-space rectangle of the caret, used to place the list under it.
@@ -420,25 +479,28 @@ final class SQLTextView: NSTextView {
     @objc func toggleLineComment(_ sender: Any?) {
         let text = string as NSString
         let lineRange = text.lineRange(for: selectedRange())
-        let block = text.substring(with: lineRange)
-        let lines = block.components(separatedBy: "\n")
-        let meaningful = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let lines = SQLTextView.lines(of: text.substring(with: lineRange))
+        let meaningful = lines.filter { !$0.content.trimmingCharacters(in: .whitespaces).isEmpty }
         let allCommented = !meaningful.isEmpty && meaningful.allSatisfy {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("--")
+            $0.content.trimmingCharacters(in: .whitespaces).hasPrefix("--")
         }
 
-        let transformed = lines.map { line -> String in
+        func toggle(_ line: String) -> String {
             if line.trimmingCharacters(in: .whitespaces).isEmpty { return line }
             if allCommented {
                 guard let range = line.range(of: "--") else { return line }
+                // The space after "--" goes with it, not whatever the line starts
+                // with: a tab-indented line gained a space on every round trip.
+                var end = range.upperBound
+                if end < line.endIndex, line[end] == " " { end = line.index(after: end) }
                 var result = line
-                result.removeSubrange(range)
-                if result.hasPrefix(" ") && line[range.upperBound...].hasPrefix(" ") { result.removeFirst() }
+                result.removeSubrange(range.lowerBound..<end)
                 return result
             }
             let indent = line.prefix { $0 == " " || $0 == "\t" }
             return indent + "-- " + line.dropFirst(indent.count)
-        }.joined(separator: "\n")
+        }
+        let transformed = lines.map { toggle($0.content) + $0.ending }.joined()
 
         replaceAndSelect(range: lineRange, with: transformed)
     }
@@ -446,13 +508,35 @@ final class SQLTextView: NSTextView {
     private func transformSelectedLines(_ transform: (String) -> String) {
         let text = string as NSString
         let lineRange = text.lineRange(for: selectedRange())
-        let block = text.substring(with: lineRange)
-        let hasTrailingNewline = block.hasSuffix("\n")
-        var lines = block.components(separatedBy: "\n")
-        if hasTrailingNewline { lines.removeLast() }
-        var transformed = lines.map(transform).joined(separator: "\n")
-        if hasTrailingNewline { transformed += "\n" }
+        let transformed = SQLTextView.lines(of: text.substring(with: lineRange))
+            .map { transform($0.content) + $0.ending }
+            .joined()
         replaceAndSelect(range: lineRange, with: transformed)
+    }
+
+    /// `block`'s lines as `lineRange(for:)` sees them, each split from the break it
+    /// ends in so that break goes back unchanged.
+    ///
+    /// A script saved on Windows ends its lines in "\r\n", which Swift counts as one
+    /// Character: `hasSuffix("\n")` missed it and splitting on "\n" left a "\r" on
+    /// every line, so Tab indented the line after the selection and a blank line read
+    /// as code that was not commented.
+    private static func lines(of block: String) -> [(content: String, ending: String)] {
+        let text = block as NSString
+        // The empty last line after a trailing break is still a line.
+        guard text.length > 0 else { return [("", "")] }
+        var lines: [(content: String, ending: String)] = []
+        var location = 0
+        while location < text.length {
+            var end = 0
+            var contentsEnd = 0
+            text.getLineStart(nil, end: &end, contentsEnd: &contentsEnd,
+                              for: NSRange(location: location, length: 0))
+            lines.append((text.substring(with: NSRange(location: location, length: contentsEnd - location)),
+                          text.substring(with: NSRange(location: contentsEnd, length: end - contentsEnd))))
+            location = end
+        }
+        return lines
     }
 
     private func replaceAndSelect(range: NSRange, with replacement: String) {
@@ -499,6 +583,12 @@ final class SQLTextView: NSTextView {
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity,
                                     stillSelecting: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        // A click, Go To Line or F2 takes the caret out of the word the list was made
+        // for. Left open, the list's next refresh re-showed it unfiltered there and
+        // Return inserted a completion instead of a line break.
+        if let anchor = completionAnchor, rangeForUserCompletion.location != anchor {
+            dismissCompletions()
+        }
         needsDisplay = true
         sqlDelegate?.sqlTextViewDidChangeCaret(self)
     }

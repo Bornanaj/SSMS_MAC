@@ -399,6 +399,14 @@ public enum BackupJobScripts {
 
     // MARK: Restore verification
 
+    /// A condition on the backup set aliased `alias`: it can be restored from a file, so it was
+    /// not written to NUL, as the Compression Analyzer's test backups are, and not taken by
+    /// another tool through a virtual device, whose "file" is a device name.
+    static func restorable(_ alias: String) -> String {
+        "NOT EXISTS (SELECT 1 FROM msdb.dbo.backupmediafamily AS mf WHERE mf.media_set_id = \(alias).media_set_id "
+            + "AND (mf.device_type = 7 OR UPPER(mf.physical_device_name) IN (N'NUL', N'NUL:')))"
+    }
+
     /// The step of a scheduled restore (backup verification) job. It reads the backups from this
     /// server's msdb, so it verifies backups taken on the same instance.
     public static func restoreStep(_ options: RestoreJobOptions, capabilities: BackupServerCapabilities,
@@ -422,18 +430,19 @@ public enum BackupJobScripts {
         s.append("DECLARE @full int, @diff int, @log int, @base int, @last numeric(25, 0), @next numeric(25, 0),")
         s.append("        @sql nvarchar(max), @moves nvarchar(max), @files nvarchar(max), @ok bit = 0, @checked bit = 1,")
         s.append("        @errors nvarchar(max) = N'', @warnings nvarchar(max) = N'', @report nvarchar(max) = N'',")
-        s.append("        @position int, @logs int = 0;")
+        s.append("        @position int, @logs int = 0, @fork uniqueidentifier, @checksum nvarchar(20);")
         s.append("IF RIGHT(@data_folder, 1) NOT IN (N'/', N'\\') SET @data_folder += @separator;")
         s.append("IF RIGHT(@log_folder, 1) NOT IN (N'/', N'\\') SET @log_folder += @separator;")
         s.append("BEGIN TRY")
         s.append("    IF @target IN (N'master', N'model', N'msdb', N'tempdb') OR @target = @source")
         s.append("        RAISERROR(N'The verification database must be a different, user database.', 16, 1);")
-        s.append("    SELECT TOP (1) @full = backup_set_id FROM msdb.dbo.backupset")
-        s.append("    WHERE database_name = @source AND type = 'D' AND is_damaged = 0 ORDER BY backup_finish_date DESC;")
+        s.append("    SELECT TOP (1) @full = bs.backup_set_id FROM msdb.dbo.backupset AS bs")
+        s.append("    WHERE bs.database_name = @source AND bs.type = 'D' AND bs.is_damaged = 0 AND \(restorable("bs"))")
+        s.append("    ORDER BY bs.backup_finish_date DESC;")
         s.append("    IF @full IS NULL RAISERROR(N'There is no full backup of %s in the backup history.', 16, 1, @source);")
         if options.source == .latestSet {
             s.append("    SELECT TOP (1) @diff = d.backup_set_id FROM msdb.dbo.backupset AS d")
-            s.append("    WHERE d.database_name = @source AND d.type = 'I' AND d.is_damaged = 0")
+            s.append("    WHERE d.database_name = @source AND d.type = 'I' AND d.is_damaged = 0 AND \(restorable("d"))")
             s.append("      AND d.database_backup_lsn = (SELECT checkpoint_lsn FROM msdb.dbo.backupset WHERE backup_set_id = @full)")
             s.append("    ORDER BY d.backup_finish_date DESC;")
         }
@@ -450,7 +459,8 @@ public enum BackupJobScripts {
             s.append("        EXEC (@sql);")
             s.append("    END")
         }
-        let checksum = options.checksum ? ", CHECKSUM" : ""
+        // RESTORE … WITH CHECKSUM fails on a backup taken without checksums, so it follows each set.
+        let checksum = options.checksum ? "CASE WHEN has_backup_checksums = 1 THEN N', CHECKSUM' ELSE N'' END" : "N''"
         s.append("    SET @base = @full;")
         s.append("    WHILE @base IS NOT NULL")
         s.append("    BEGIN")
@@ -460,17 +470,18 @@ public enum BackupJobScripts {
         s.append("            + REPLACE(mf.physical_device_name, N'''', N'''''') + N''''")
         s.append("        FROM msdb.dbo.backupmediafamily AS mf JOIN msdb.dbo.backupset AS bs ON bs.media_set_id = mf.media_set_id")
         s.append("        WHERE bs.backup_set_id = @base AND mf.mirror = 0 ORDER BY mf.family_sequence_number;")
-        s.append("        SELECT @position = position, @last = last_lsn FROM msdb.dbo.backupset WHERE backup_set_id = @base;")
+        s.append("        SELECT @position = position, @last = last_lsn, @fork = last_recovery_fork_guid,")
+        s.append("               @checksum = \(checksum) FROM msdb.dbo.backupset WHERE backup_set_id = @base;")
         s.append("        IF @base = @full")
         s.append("            SET @sql = N'RESTORE DATABASE ' + QUOTENAME(@target) + N' FROM ' + @files + N' WITH FILE = '")
-        s.append("                + CAST(@position AS nvarchar(10)) + @moves + N', REPLACE, NORECOVERY\(checksum), STATS = 10';")
+        s.append("                + CAST(@position AS nvarchar(10)) + @moves + N', REPLACE, NORECOVERY' + @checksum + N', STATS = 10';")
         s.append("        ELSE IF @base = @diff")
         s.append("            SET @sql = N'RESTORE DATABASE ' + QUOTENAME(@target) + N' FROM ' + @files + N' WITH FILE = '")
-        s.append("                + CAST(@position AS nvarchar(10)) + N', NORECOVERY\(checksum), STATS = 10';")
+        s.append("                + CAST(@position AS nvarchar(10)) + N', NORECOVERY' + @checksum + N', STATS = 10';")
         s.append("        ELSE")
         s.append("        BEGIN")
         s.append("            SET @sql = N'RESTORE LOG ' + QUOTENAME(@target) + N' FROM ' + @files + N' WITH FILE = '")
-        s.append("                + CAST(@position AS nvarchar(10)) + N', NORECOVERY\(checksum)';")
+        s.append("                + CAST(@position AS nvarchar(10)) + N', NORECOVERY' + @checksum;")
         s.append("            SET @logs += 1;")
         s.append("        END")
         s.append("        EXEC (@sql);")
@@ -480,9 +491,16 @@ public enum BackupJobScripts {
             s.append("        ELSE")
             s.append("        BEGIN")
             s.append("            SET @log = NULL;")
-            s.append("            SELECT TOP (1) @log = backup_set_id FROM msdb.dbo.backupset")
-            s.append("            WHERE database_name = @source AND type = 'L' AND is_copy_only = 0 AND is_damaged = 0")
-            s.append("              AND first_lsn <= @last AND last_lsn > @last ORDER BY last_lsn;")
+            // After a restore WITH RECOVERY the log taken before it, on the abandoned recovery fork,
+            // and the first one taken after it both continue from the same LSN: the newer one leads
+            // to the latest. The first log after the full or differential must also start or end
+            // on its fork, so a full left on an abandoned fork is not followed by the new fork's logs.
+            s.append("            SELECT TOP (1) @log = bs.backup_set_id FROM msdb.dbo.backupset AS bs")
+            s.append("            WHERE bs.database_name = @source AND bs.type = 'L' AND bs.is_copy_only = 0 AND bs.is_damaged = 0")
+            s.append("              AND bs.first_lsn <= @last AND bs.last_lsn > @last AND \(restorable("bs"))")
+            s.append("              AND (@base NOT IN (@full, ISNULL(@diff, 0)) OR @fork IS NULL OR bs.first_recovery_fork_guid IS NULL")
+            s.append("                   OR @fork IN (bs.first_recovery_fork_guid, bs.last_recovery_fork_guid))")
+            s.append("            ORDER BY bs.backup_finish_date DESC;")
             s.append("            SET @base = @log;")
             s.append("        END")
         } else {

@@ -68,7 +68,15 @@ public enum SQLBrowser {
                 channel.pipeline.addHandler(BrowserHandler(promise: promise))
             }
 
-        let channel = try await bootstrap.bind(host: "0.0.0.0", port: 0).get()
+        // Every way out of here completes the promise: nothing else would once the
+        // channel is gone, and NIO traps on a leaked promise in debug builds.
+        let channel: Channel
+        do {
+            channel = try await bootstrap.bind(host: "0.0.0.0", port: 0).get()
+        } catch {
+            promise.fail(error)
+            throw error
+        }
         let scheduled = channel.eventLoop.scheduleTask(in: timeout) {
             promise.fail(TDSError.timeout("SQL Server Browser did not answer on UDP 1434"))
             channel.close(promise: nil)
@@ -85,6 +93,8 @@ public enum SQLBrowser {
             return result
         } catch {
             scheduled.cancel()
+            // A failed lookup or send ends up here with the promise still open.
+            promise.fail(error)
             try? await channel.close().get()
             throw error
         }

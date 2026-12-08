@@ -280,12 +280,16 @@ public enum DataCompareMapper {
     }
 
     private static func setKey(_ mapping: inout DataTableMapping, columns: [String]) {
-        // Key columns go first, in key order.
+        // Key columns go first, in key order. A key naming a column the mapping lacks (renamed
+        // since a project was saved, mistyped on the command line) sets no key at all: matching
+        // on the columns that remain pairs rows that are not the same row, and the sync would
+        // then overwrite one with the other.
         var keyed: [DataColumnMapping] = []
         var rest = mapping.columns
         for name in columns {
+            if keyed.contains(where: { $0.sourceColumn.caseInsensitiveCompare(name) == .orderedSame }) { continue }
             guard let index = rest.firstIndex(where: { $0.sourceColumn.caseInsensitiveCompare(name) == .orderedSame })
-            else { continue }
+            else { return }
             var column = rest.remove(at: index)
             column.isKey = true
             column.isIncluded = true

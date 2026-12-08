@@ -278,19 +278,28 @@ final class CompletionPanelController {
     }
 }
 
+extension NSEvent.ModifierFlags {
+    /// The flags a key binding is matched against. macOS stamps the arrow, page and
+    /// keypad keys with numericPad and function, and Caps Lock is a lock rather than a
+    /// key being held, so none of the three counts: with Caps Lock on, a match on the
+    /// raw flags let every list key through to the editor and Command-/ did nothing.
+    var bindingFlags: NSEvent.ModifierFlags {
+        intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+    }
+}
+
 /// The keys the completion list owns while it is up, resolved from a key event.
 ///
-/// macOS stamps the arrow, page and keypad keys with the numericPad and function
-/// flags, so they are not modifiers here: a check that only accepted an empty flag
-/// set never saw an arrow key at all, and the arrows moved the caret instead of the
-/// selection. Shift is allowed through; anything else (Command-Down, say) belongs
+/// The arrow, page and keypad keys carry the numericPad and function flags, so they
+/// are not modifiers here (see `bindingFlags`): a check that only accepted an empty
+/// flag set never saw an arrow key at all, and the arrows moved the caret instead of
+/// the selection. Shift is allowed through; anything else (Command-Down, say) belongs
 /// to the editor.
 enum CompletionKey: Equatable {
     case up, down, pageUp, pageDown, commit, dismiss
 
     static func resolve(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> CompletionKey? {
-        let modifiers = flags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.numericPad, .function])
+        let modifiers = flags.bindingFlags
         guard modifiers.isEmpty || modifiers == [.shift] else { return nil }
         switch keyCode {
         case 126: return .up

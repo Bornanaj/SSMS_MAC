@@ -271,17 +271,26 @@ final class RestoreWizardModel: ObservableObject {
     private func perform(window: BackupWindowModel) async {
         var plannerToRun = planner
         let takeTail = !createNew && options.tailLogBackup && canBackUpTail
+        // Only a restore to the latest point goes on to the tail: the chain shown, with no point
+        // in time, is the one the latest point needs. An older backup or a point in time is
+        // restored as chosen, and the tail is only kept.
+        let latest = try? RestoreChainBuilder.chain(pointInTime: nil, in: sets).get()
+        let toLatest = !usePointInTime && latest != nil && latest?.steps.map(\.id) == chain?.steps.map(\.id)
         if takeTail {
             progressText = "Backing up the tail of the log"
             do {
                 try await RestoreRunner.backUpTail(session: session, database: options.destinationDatabase,
                                                    path: options.tailLogPath, killConnections: options.killConnections)
                 // The tail now belongs in the chain when restoring the same database to its latest point.
-                if source == .history && sourceDatabase.caseInsensitiveCompare(options.destinationDatabase) == .orderedSame {
+                if toLatest, let shown = chain, source == .history,
+                   sourceDatabase.caseInsensitiveCompare(options.destinationDatabase) == .orderedSame {
                     let refreshed = (try? await BackupHistoryReader(session: session).backupSets(database: sourceDatabase)) ?? sets
-                    let rebuilt = usePointInTime ? RestoreChainBuilder.chain(pointInTime: pointInTime, in: refreshed)
-                        : RestoreChainBuilder.chain(pointInTime: nil, in: refreshed)
-                    if case .success(let value) = rebuilt { chain = value }
+                    // The chain shown, extended by the log backups taken since it ends, the tail among
+                    // them; so the restore keeps the chosen full backup, its file moves and its logs.
+                    let kept = Set(shown.steps.map(\.id))
+                    let end = shown.steps.last?.finished ?? .distantPast
+                    let extended = refreshed.filter { kept.contains($0.id) || ($0.isLog && ($0.finished ?? .distantPast) >= end) }
+                    if case .success(let value) = RestoreChainBuilder.chain(pointInTime: nil, in: extended) { chain = value }
                 }
                 var adjusted = options
                 adjusted.tailLogBackup = false

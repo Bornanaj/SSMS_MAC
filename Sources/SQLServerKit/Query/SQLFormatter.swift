@@ -57,11 +57,19 @@ public struct SQLFormatter: Sendable {
         var pendingBlankLines = 0
         var inSelectList = false
 
+        // Ends the line, dropping the spaces left at its end. Only the line breaks the
+        // formatter writes pass here; one inside a string literal, a comment or a
+        // bracketed name is part of that token and keeps every space before it.
+        func endLine() {
+            while output.hasSuffix(" ") { output.removeLast() }
+            output += "\n"
+        }
+
         // Emits the line break only; callers write the indentation themselves so it
         // never ends up applied twice.
         func newline() {
             guard !atLineStart else { return }
-            output += "\n"
+            endLine()
             atLineStart = true
         }
 
@@ -87,18 +95,19 @@ public struct SQLFormatter: Sendable {
 
             switch token.kind {
             case .whitespace:
-                // Preserve at most one blank line between statements.
-                let newlines = token.text.filter { $0 == "\n" }.count
+                // Preserve at most one blank line between statements. Counted in
+                // scalars: a Windows "\r\n" is one Character, never equal to "\n".
+                let newlines = token.text.unicodeScalars.filter { $0 == "\n" }.count
                 if newlines >= 2 { pendingBlankLines = 1 }
                 index += 1
                 continue
 
             case .lineComment, .blockComment:
-                if pendingBlankLines > 0 { output += "\n"; pendingBlankLines = 0 }
+                if pendingBlankLines > 0 { endLine(); pendingBlankLines = 0 }
                 newline()
                 indentLine()
                 output += token.text
-                output += "\n"
+                endLine()
                 atLineStart = true
                 index += 1
                 previous = token
@@ -114,7 +123,7 @@ public struct SQLFormatter: Sendable {
 
             if pendingBlankLines > 0 {
                 newline()
-                output += "\n"
+                endLine()
                 indentLine()
                 atLineStart = true
                 pendingBlankLines = 0
@@ -124,17 +133,19 @@ public struct SQLFormatter: Sendable {
                 newline()
                 var separator = "GO"
                 // `GO 5` repeats the batch; the count has to stay on the GO line, or the
-                // batch splitter hands "5" to the next batch as T-SQL.
+                // batch splitter hands "5" to the next batch as T-SQL. A number on the
+                // next line is not a count, so the look stops at any line break, CRLF too.
                 var look = index + 1
                 while look < tokens.count, tokens[look].kind == .whitespace,
-                      !tokens[look].text.contains("\n") {
+                      !tokens[look].text.unicodeScalars.contains("\n") {
                     look += 1
                 }
                 if look < tokens.count, tokens[look].kind == .number {
                     separator += " " + tokens[look].text
                     index = look
                 }
-                output += separator + "\n"
+                output += separator
+                endLine()
                 atLineStart = true
                 indent = 0
                 parenDepth = 0
@@ -149,7 +160,8 @@ public struct SQLFormatter: Sendable {
                 inSelectList = false
                 newline()
                 indentLine()
-                emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil), spaceBefore: false)
+                emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil,
+                             following: SQLFormatter.significant(after: index, in: tokens)), spaceBefore: false)
                 index += 1
                 previous = token
                 continue
@@ -159,7 +171,8 @@ public struct SQLFormatter: Sendable {
                 if upper == "END" { indent = max(0, indent - 1) }
                 newline()
                 indentLine()
-                emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil), spaceBefore: false)
+                emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil,
+                             following: SQLFormatter.significant(after: index, in: tokens)), spaceBefore: false)
                 if upper == "BEGIN" { indent += 1 }
                 inSelectList = (upper == "SELECT")
                 index += 1
@@ -170,7 +183,8 @@ public struct SQLFormatter: Sendable {
             if isWord, SQLFormatter.continuations.contains(upper), parenDepth == 0 {
                 newline()
                 indentLine(extra: 1)
-                emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil), spaceBefore: false)
+                emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil,
+                             following: SQLFormatter.significant(after: index, in: tokens)), spaceBefore: false)
                 index += 1
                 previous = token
                 continue
@@ -204,7 +218,8 @@ public struct SQLFormatter: Sendable {
             }
 
             if token.kind == .op {
-                emit(token.text, spaceBefore: token.text != ".")
+                // `t.*` stays together: the star after a qualifier is part of the name.
+                emit(token.text, spaceBefore: token.text != "." && previous?.text != ".")
                 index += 1
                 previous = token
                 continue
@@ -213,20 +228,74 @@ public struct SQLFormatter: Sendable {
             // A dot binds tightly on both sides: schema.table.column
             let tightLeft = previous?.kind == .punctuation && previous?.text == "."
                 || previous?.kind == .op && previous?.text == "."
-            emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil), spaceBefore: !tightLeft)
+            emit(cased(token, after: previous, next: index + 1 < tokens.count ? tokens[index + 1] : nil,
+                             following: SQLFormatter.significant(after: index, in: tokens)), spaceBefore: !tightLeft)
             index += 1
             previous = token
         }
 
-        return output
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { line in
-                String(line).hasSuffix(" ")
-                    ? String(String(line).reversed().drop { $0 == " " }.reversed())
-                    : String(line)
+        return output.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    /// The first token after `index` that is not whitespace or a comment.
+    static func significant(after index: Int, in tokens: [TSQLToken]) -> TSQLToken? {
+        var look = index + 1
+        while look < tokens.count {
+            switch tokens[look].kind {
+            case .whitespace, .lineComment, .blockComment: look += 1
+            default: return tokens[look]
             }
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+        }
+        return nil
+    }
+
+    /// Where an unreserved word that could be a name (`TSQLKeywords.contextual`) is
+    /// certainly a keyword, judged from its neighbours: `PARTITION BY`, `INCLUDE (…)`,
+    /// `OUTPUT inserted.*`, `@p int OUTPUT`, `RETURNS int`, `AFTER INSERT`,
+    /// `OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY`, `NEXT VALUE FOR`, `CREATE LOGIN`,
+    /// `ADD MEMBER`, `WITH PASSWORD`. Anywhere else it may be a column called Rows,
+    /// Partition or Password, and keeps its case.
+    static func isKeywordPosition(_ word: String, previous: TSQLToken?,
+                                  following: TSQLToken?) -> Bool {
+        let before = previous?.text.uppercased() ?? ""
+        let after = following?.text.uppercased() ?? ""
+        let countBefore = previous?.kind == .number || previous?.kind == .variable
+        let countAfter = following?.kind == .number || following?.kind == .variable
+        let defines = before == "CREATE" || before == "ALTER" || before == "DROP"
+        switch word {
+        case "PARTITION": return after == "BY" || defines
+        case "INCLUDE", "CONCAT": return after == "("
+        case "OUTPUT", "OUT":
+            // OUTPUT inserted.*, or a parameter's direction: @p int OUTPUT, @x OUT.
+            return after == "INSERTED" || after == "DELETED" || previous?.kind == .variable
+                || previous?.kind == .dataType || before == ")"
+        case "RETURNS": return following?.kind == .dataType || following?.kind == .variable || after == "TABLE"
+        case "AFTER": return after == "INSERT" || after == "UPDATE" || after == "DELETE"
+        case "OFFSET": return countAfter
+        case "FAST": return countAfter
+        case "NEXT": return before == "FETCH" || after == "VALUE"
+        case "FIRST", "LAST": return before == "FETCH"
+        case "ROWS": return countBefore || after == "BETWEEN" || after == "ONLY" || after == "UNBOUNDED"
+            || after == "CURRENT"
+        case "RANGE": return after == "BETWEEN" || after == "UNBOUNDED" || after == "CURRENT"
+            || after == "LEFT" || after == "RIGHT"
+        case "ONLY": return before == "ROWS" || before == "ROW"
+        case "NULLS": return before == "IGNORE" || before == "RESPECT"
+        case "SEQUENCE", "LOGIN", "ROLE": return defines
+        case "CACHE": return countAfter || before == "NO"
+        case "MEMBER": return before == "ADD" || before == "DROP"
+        case "PASSWORD": return before == "WITH"
+        case "MASKED", "ENCRYPTED": return after == "WITH"
+        case "PERIOD": return after == "FOR"
+        case "GENERATED": return after == "ALWAYS"
+        case "ALWAYS": return before == "GENERATED"
+        case "HIDDEN": return before == "START" || before == "END"
+        case "ENCRYPTION": return before == "WITH" || after == "BY"
+        case "CONNECT", "CONTROL", "TAKE": return before == "GRANT" || before == "DENY" || before == "REVOKE"
+        case "OWNERSHIP": return before == "TAKE"
+        case "DEFINITION": return before == "VIEW"
+        default: return false
+        }
     }
 
     private func shouldSpaceBeforeParen(_ previous: TSQLToken?) -> Bool {
@@ -241,7 +310,8 @@ public struct SQLFormatter: Sendable {
     /// Only words that are certainly keywords change case. The lexer classifies by word
     /// list, so a column called `Date`, `Year`, `Key` or `Count` lexes as a type or a
     /// function; re-casing it breaks the query under a case-sensitive collation.
-    private func cased(_ token: TSQLToken, after previous: TSQLToken?, next: TSQLToken?) -> String {
+    private func cased(_ token: TSQLToken, after previous: TSQLToken?, next: TSQLToken?,
+                       following: TSQLToken?) -> String {
         // After a dot the word is always a schema, table or column name.
         if let previous, previous.text == ".",
            previous.kind == .punctuation || previous.kind == .op {
@@ -249,7 +319,14 @@ public struct SQLFormatter: Sendable {
         }
         switch token.kind {
         case .keyword:
-            break
+            // Owner, Login, First, Rows… are keywords only in some places and column
+            // names in others. A name's case is what the result column and a FOR JSON
+            // key are called, and what a case-sensitive collation matches, so the words
+            // T-SQL does not reserve are re-cased only where they are certainly keywords.
+            let upper = token.text.uppercased()
+            guard !TSQLKeywords.contextual.contains(upper)
+                    || SQLFormatter.isKeywordPosition(upper, previous: previous, following: following)
+            else { return token.text }
         case .builtInFunction:
             // A function is only a function when it is called.
             guard next?.text == "(" else { return token.text }

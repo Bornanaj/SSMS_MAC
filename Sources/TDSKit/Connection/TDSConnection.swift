@@ -74,7 +74,7 @@ public final class TDSConnection: @unchecked Sendable {
         var redirects = 0
 
         while true {
-            if let instance = config.instanceName, !instance.isEmpty {
+            if config.resolvesPortThroughBrowser, let instance = config.instanceName {
                 config.port = try await SQLBrowser.resolvePort(host: config.host,
                                                                instance: instance,
                                                                group: group,
@@ -213,7 +213,9 @@ public final class TDSConnection: @unchecked Sendable {
         let promise = channel.eventLoop.makePromise(of: Void.self)
         let ssl = try NIOSSLClientHandler(context: sslContext,
                                           serverHostname: TDSConnection.sniHostname(for: configuration))
-        let notifier = TDSTLSCompletionNotifier(wrapper: wrapper) { promise.succeed(()) }
+        let notifier = TDSTLSCompletionNotifier(wrapper: wrapper,
+                                                onComplete: { promise.succeed(()) },
+                                                onFailure: { promise.fail($0) })
 
         try await channel.eventLoop.submit { [channel] in
             let sync = channel.pipeline.syncOperations

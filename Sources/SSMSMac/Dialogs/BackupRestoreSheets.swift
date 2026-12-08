@@ -274,7 +274,13 @@ struct RestoreSheet: View {
 
     private func generateScript() {
         let admin = DatabaseAdmin(session: server.session)
-        let moves = files.map { (logical: $0.logicalName, physical: $0.physicalName) }
+        // Restored under another name, the files must not land on the source database's.
+        let source = headers.first?.databaseName ?? ""
+        let moves = files.map {
+            (logical: $0.logicalName,
+             physical: DatabaseAdmin.restorePath(for: $0.physicalName, from: source,
+                                                 to: targetDatabase))
+        }
         script = admin.restoreScript(database: targetDatabase, fromPath: path,
                                      replace: replace, moveFiles: moves)
         statusText = "Review the script, then run it in a query window."

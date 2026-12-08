@@ -172,10 +172,18 @@ public enum AvailabilityGroupScripts {
         if let endpointURL = change.endpointURL {
             alter("ENDPOINT_URL = \(SQLIdentifier.literal(endpointURL))")
         }
+        // Each ALTER is checked on its own, and an asynchronous replica with automatic
+        // failover is refused (Msg 35211). So a failover mode other than automatic is set
+        // before the availability mode changes, and automatic after it, below: the replica
+        // never passes through that pairing on the way.
+        let failoverFirst = change.failoverMode.map { $0 != .automatic } ?? false
+        if failoverFirst, let mode = change.failoverMode {
+            alter("FAILOVER_MODE = \(mode.rawValue)")
+        }
         if let mode = change.availabilityMode {
             alter("AVAILABILITY_MODE = \(mode.rawValue)")
         }
-        if let mode = change.failoverMode {
+        if !failoverFirst, let mode = change.failoverMode {
             // The engine rejects automatic failover on an asynchronous replica, and the
             // pairing is easy to get wrong when both are changed at once.
             if mode == .automatic, let availability = change.availabilityMode,

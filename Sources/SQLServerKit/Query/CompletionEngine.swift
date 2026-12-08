@@ -108,7 +108,7 @@ public struct CompletionEngine: Sendable {
             // SELECT list or a WHERE clause must insert its bare name.
             return answer(localTableCompletions(context: context)
                 + tableCompletions(catalog: catalog, aliasesInScope: aliases,
-                                   withAliases: generatesAliases)
+                                   withAliases: generatesAliases, isReference: true)
                 + schemaCompletions(catalog: catalog))
 
         case .procedureReference:
@@ -169,9 +169,12 @@ public struct CompletionEngine: Sendable {
         return items
     }
 
+    /// `isReference` is a FROM, JOIN, UPDATE or INTO naming the table itself, rather
+    /// than a qualifier for one of its columns.
     private func tableCompletions(catalog: IntelliSenseCatalog?,
                                   aliasesInScope: Set<String> = [],
-                                  withAliases: Bool = false) -> [CompletionItem] {
+                                  withAliases: Bool = false,
+                                  isReference: Bool = false) -> [CompletionItem] {
         guard let catalog else { return [] }
         return catalog.tables.map { object in
             var item = CompletionItem.make(
@@ -183,6 +186,15 @@ public struct CompletionEngine: Sendable {
                     .joined(separator: "\n")
                     + (object.columns.count > 8 ? "\n… \(object.columns.count - 8) more" : ""),
                 priority: object.schema.lowercased() == "dbo" ? 100 : 140)
+            // archive.Orders and dbo.Orders are two rows, and the popup keys rows by id.
+            item.id = "\(item.kind.rawValue):\(object.qualifiedName)"
+            // A bare name binds to the default schema, dbo, so a table anywhere else
+            // has to be named with its schema or the server cannot find it.
+            if isReference, object.schema.caseInsensitiveCompare("dbo") != .orderedSame {
+                let schema = SQLIdentifier.isRegular(object.schema)
+                    ? object.schema : SQLIdentifier.quote(object.schema)
+                item.insertText = schema + "." + item.insertText
+            }
             if withAliases {
                 let alias = SQLAssist.suggestedAlias(for: object.name, existing: aliasesInScope)
                 item.insertText += " AS \(alias)"

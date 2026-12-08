@@ -325,68 +325,84 @@ struct BackupCommand {
     static func runRestore(_ args: Arguments) async throws -> ExitCode {
         let quiet = args.flag("quiet")
         guard let target = args.string("database") else { throw CLIError.usage("--database (the database to restore to) is required.") }
+        // Everything the command asks for is read and checked before the tail is backed up: the
+        // tail leaves the database restoring, so a mistake found after it would leave the
+        // database unusable without restoring anything.
+        let backupSetID = try args.int("backup-set-id")
+        var stopAt: Date?
+        if backupSetID == nil, !args.flag("full-only"), let text = args.string("stop-at") {
+            guard let date = ServerTime.parse(text) else { throw CLIError.usage("--stop-at is 'yyyy-mm-dd hh:mm:ss'.") }
+            stopAt = date
+        }
         let session = try await ConnectionArguments(prefix: "", args: args).connect()
         defer { Task { await session.close() } }
         let capabilities = try await BackupCapabilityProbe(session: session).probe()
 
-        // The tail is backed up before the history is read, so a restore to the latest point
-        // restores it too. A script only shows the step.
-        var tailTaken = false
-        if let tail = args.string("tail-log"), !args.flag("script") {
-            let state = try await session.metadataQuery(
-                "SELECT state_desc FROM sys.databases WHERE name = \(SQLIdentifier.literal(target))", database: "master")
-            if state.resultSets.first?.dictionaries().first?.string("state_desc") == "ONLINE" {
-                log("Backing up the tail of \(target)'s log to \(tail)", quiet: quiet)
-                try await RestoreRunner.backUpTail(session: session, database: target, path: tail,
-                                                   killConnections: !args.flag("no-kill"))
-                tailTaken = true
-            }
-        }
-
         let files = args.list("files") + args.positional
-        var sets: [BackupSetInfo]
-        if files.isEmpty {
-            let source = args.string("source") ?? target
-            sets = try await BackupHistoryReader(session: session).backupSets(database: source)
-            if sets.isEmpty { throw CLIError.failed("There is no backup history for \(source) on this server.") }
-        } else {
+        func readSets() async throws -> [BackupSetInfo] {
+            if files.isEmpty {
+                let source = args.string("source") ?? target
+                let sets = try await BackupHistoryReader(session: session).backupSets(database: source)
+                if sets.isEmpty { throw CLIError.failed("There is no backup history for \(source) on this server.") }
+                return sets
+            }
             let read = await BackupMediaReader(session: session).read(paths: files)
             for problem in read.problems { log("warning: \(problem)", quiet: false) }
-            sets = read.sets
-            if sets.isEmpty { throw CLIError.failed("No backup sets could be read from the files.") }
+            if read.sets.isEmpty { throw CLIError.failed("No backup sets could be read from the files.") }
+            return read.sets
+        }
+        func buildChain(in sets: [BackupSetInfo]) throws -> Result<RestoreChain, RestoreChainError> {
+            if let id = backupSetID {
+                guard let target = sets.first(where: { $0.id == id }) else { throw CLIError.failed("No backup set \(id).") }
+                return RestoreChainBuilder.chain(ending: target, in: sets)
+            }
+            if args.flag("full-only") {
+                guard let full = sets.filter(\.isFull).max(by: { ($0.finished ?? .distantPast) < ($1.finished ?? .distantPast) })
+                else { throw CLIError.failed("There is no full backup.") }
+                return .success(RestoreChain(full: full, differential: nil, logs: []))
+            }
+            return RestoreChainBuilder.chain(pointInTime: stopAt, in: sets)
+        }
+        func state() async throws -> String? {
+            let existing = try await session.metadataQuery(
+                "SELECT state_desc FROM sys.databases WHERE name = \(SQLIdentifier.literal(target))", database: "master")
+            return existing.resultSets.first?.dictionaries().first?.string("state_desc")
         }
 
-        let chainResult: Result<RestoreChain, RestoreChainError>
-        if let id = try args.int("backup-set-id") {
-            guard let target = sets.first(where: { $0.id == id }) else { throw CLIError.failed("No backup set \(id).") }
-            chainResult = RestoreChainBuilder.chain(ending: target, in: sets)
-        } else if args.flag("full-only") {
-            guard let full = sets.filter(\.isFull).max(by: { ($0.finished ?? .distantPast) < ($1.finished ?? .distantPast) })
-            else { throw CLIError.failed("There is no full backup.") }
-            chainResult = .success(RestoreChain(full: full, differential: nil, logs: []))
-        } else {
-            var stopAt: Date?
-            if let text = args.string("stop-at") {
-                guard let date = ServerTime.parse(text) else { throw CLIError.usage("--stop-at is 'yyyy-mm-dd hh:mm:ss'.") }
-                stopAt = date
-            }
-            chainResult = RestoreChainBuilder.chain(pointInTime: stopAt, in: sets)
+        // The tail is backed up before the history is read again, so a restore to the latest
+        // point restores it too. A script only shows the step.
+        let tail = args.string("tail-log")
+        var current = try await state()
+        let takeTail = tail != nil && !args.flag("script") && current == "ONLINE"
+        // Only the target's own history will hold the tail.
+        let ownHistory = files.isEmpty && (args.string("source") ?? target).caseInsensitiveCompare(target) == .orderedSame
+        var sets = try await readSets()
+        var chainResult = try buildChain(in: sets)
+        if takeTail, ownHistory, case .failure(.pointInTimeNotCovered) = chainResult, let stopAt,
+           capabilities.serverTime.map({ stopAt <= $0 }) ?? true {
+            // Only the tail reaches that time; until it is taken, the rest is checked against
+            // the latest chain, which the tail extends.
+            chainResult = RestoreChainBuilder.chain(pointInTime: nil, in: sets)
         }
-        let chain: RestoreChain
+        var chain: RestoreChain
         switch chainResult {
         case .success(let value): chain = value
         case .failure(let error): throw CLIError.failed(error.description)
+        }
+        // A latest chain only has a note when it stops short of newer log backups; the tail
+        // comes after them, so it could never be restored.
+        if takeTail, ownHistory, backupSetID == nil, !args.flag("full-only"), stopAt == nil, let note = chain.notes.first {
+            throw CLIError.failed("The tail of the log would be backed up but could not be restored. \(note)")
         }
 
         var options = RestoreOptions()
         options.destinationDatabase = target
         options.replaceExisting = args.flag("replace")
         options.killConnections = !args.flag("no-kill")
-        if let tail = args.string("tail-log"), !tailTaken {
+        if let tail {
             options.tailLogBackup = true
             options.tailLogPath = tail
         }
-        if tailTaken { options.replaceExisting = true }
         if args.flag("original-locations") { options.fileLocation = .original }
         if args.has("data-folder") || args.has("log-folder") {
             options.fileLocation = .folders
@@ -415,16 +431,47 @@ struct BackupCommand {
         options.keepReplication = args.flag("keep-replication")
         if let region = args.string("s3-region") { options.s3Region = region }
 
-        let existing = try await session.metadataQuery(
-            "SELECT state_desc FROM sys.databases WHERE name = \(SQLIdentifier.literal(target))", database: "master")
-        let state = existing.resultSets.first?.dictionaries().first?.string("state_desc")
         let reader = BackupMediaReader(session: session)
-        let fileList = try await reader.fileList(for: chain.full)
-        let planner = RestorePlanner(chain: chain, files: fileList, options: options, capabilities: capabilities,
-                                     destinationExists: state != nil, destinationIsRestoring: state == "RESTORING")
+        var fileList = try await reader.fileList(for: chain.full)
+        var planner = RestorePlanner(chain: chain, files: fileList, options: options, capabilities: capabilities,
+                                     destinationExists: current != nil, destinationIsRestoring: current == "RESTORING")
         let problems = planner.validationErrors()
         if !problems.isEmpty { throw CLIError.usage(problems.joined(separator: "\n")) }
-        for note in chain.notes { log("note: \(note)", quiet: quiet) }
+
+        if takeTail, let tail {
+            log("Backing up the tail of \(target)'s log to \(tail)", quiet: quiet)
+            try await RestoreRunner.backUpTail(session: session, database: target, path: tail,
+                                               killConnections: options.killConnections)
+            do {
+                if files.isEmpty {
+                    sets = try await readSets()
+                    switch try buildChain(in: sets) {
+                    case .success(let value): chain = value
+                    case .failure(let error): throw CLIError.failed(error.description)
+                    }
+                }
+                options.tailLogBackup = false
+                options.replaceExisting = true
+                current = try await state()
+                if chain.full.id != planner.chain.full.id { fileList = try await reader.fileList(for: chain.full) }
+                planner = RestorePlanner(chain: chain, files: fileList, options: options, capabilities: capabilities,
+                                         destinationExists: current != nil, destinationIsRestoring: current == "RESTORING")
+                let problems = planner.validationErrors()
+                if !problems.isEmpty { throw CLIError.failed(problems.joined(separator: "\n")) }
+            } catch {
+                // Nothing has been restored over the database yet, so it is brought back as it was.
+                log("Recovering \(target), which the tail-log backup left restoring", quiet: false)
+                do {
+                    try await RestoreRunner.recoverAfterTail(session: session, database: target,
+                                                             killedConnections: options.killConnections)
+                } catch {
+                    log("warning: \(target) could not be recovered and is still restoring: \(describe(error))", quiet: false)
+                }
+                throw error
+            }
+        }
+        // A note says the restore stops short of what was asked, so --quiet does not hide it.
+        for note in chain.notes { log("note: \(note)", quiet: false) }
         if args.flag("script") {
             print(planner.script())
             return .success
@@ -446,7 +493,7 @@ struct BackupCommand {
             return .error
         }
         log(String(format: "Restore succeeded in %.1f s.", outcome.duration), quiet: quiet)
-        return outcome.hasWarnings ? .warning : .success
+        return outcome.hasWarnings || !chain.notes.isEmpty ? .warning : .success
     }
 
     // MARK: - verify

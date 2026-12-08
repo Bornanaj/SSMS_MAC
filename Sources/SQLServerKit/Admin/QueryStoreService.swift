@@ -373,6 +373,8 @@ public struct QueryStoreService: Sendable {
         let divisor = effective.isMicroseconds ? "1000.0" : "1.0"
         let minimum = max(1, minimumExecutions)
 
+        // ORDER BY takes a select-list alias on its own but not inside an expression
+        // (Msg 207), so the ranking spells the two averages out again, as HAVING does.
         let sql = """
         WITH windows AS (
             SELECT
@@ -413,7 +415,10 @@ public struct QueryStoreService: Sendable {
                / NULLIF(SUM(CASE WHEN w.IsRecent = 1 THEN w.count_executions END), 0)
              > SUM(CASE WHEN w.IsRecent = 0 THEN w.MetricWeight END)
                / NULLIF(SUM(CASE WHEN w.IsRecent = 0 THEN w.count_executions END), 0)
-        ORDER BY RecentAverage - BaselineAverage DESC
+        ORDER BY SUM(CASE WHEN w.IsRecent = 1 THEN w.MetricWeight END)
+                 / NULLIF(SUM(CASE WHEN w.IsRecent = 1 THEN w.count_executions END), 0)
+               - SUM(CASE WHEN w.IsRecent = 0 THEN w.MetricWeight END)
+                 / NULLIF(SUM(CASE WHEN w.IsRecent = 0 THEN w.count_executions END), 0) DESC
         """
 
         let result = try await session.metadataQuery(sql, database: database)

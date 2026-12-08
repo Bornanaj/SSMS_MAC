@@ -18,17 +18,18 @@ info()  { printf '\033[36m==>\033[0m %s\n' "$*"; }
 TARGET="${1:-}"
 
 if [ -z "$TARGET" ]; then
-    # Nothing given: offer whatever is sitting in Downloads.
-    mapfile -t CANDIDATES < <(ls -t "$HOME"/Downloads/SSMS*for*Mac*.pkg \
-                                    "$HOME"/Downloads/SSMS*forMac*.pkg \
-                                    "$HOME"/Downloads/SSMS*for*Mac*.dmg \
-                                    2>/dev/null | head -5)
-    if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+    # Nothing given: offer whatever is sitting in Downloads. Plain command substitution
+    # rather than mapfile, which macOS's /bin/bash 3.2 does not have. `|| true` because ls
+    # fails on any pattern that matches nothing, and pipefail would end the script there.
+    TARGET="$(ls -t "$HOME"/Downloads/SSMS*for*Mac*.pkg \
+                    "$HOME"/Downloads/SSMS*forMac*.pkg \
+                    "$HOME"/Downloads/SSMS*for*Mac*.dmg \
+                    2>/dev/null | head -1 || true)"
+    if [ -z "$TARGET" ]; then
         red "Pass the file to clear, for example:"
         echo "  ./Scripts/allow-download.sh ~/Downloads/SSMS-for-Mac-1.3.1.pkg"
         exit 1
     fi
-    TARGET="${CANDIDATES[0]}"
     info "no path given, using the newest match: $TARGET"
 fi
 

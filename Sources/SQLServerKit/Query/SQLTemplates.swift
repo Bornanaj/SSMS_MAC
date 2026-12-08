@@ -143,7 +143,9 @@ public enum SQLTemplates {
             var closing: String.Index?
             while cursor < end {
                 let character: Character = body[cursor]
-                if character == "\n" || character == "\r" || character == "<" { break }
+                // `isNewline`, not a comparison with "\n": a CRLF line break is one
+                // Character, equal to neither "\n" nor "\r".
+                if character.isNewline || character == "<" { break }
                 if character == ">" {
                     closing = cursor
                     break

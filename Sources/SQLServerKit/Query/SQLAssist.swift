@@ -28,7 +28,6 @@ public enum SQLAssist {
 
         let statement = statementRange(significant, containing: offset)
         let context = IntelliSenseContext.analyse(tokens: tokens, offset: offset)
-        guard !context.sources.isEmpty else { return nil }
 
         // Only wildcards in a select list, never COUNT(*) and never a multiplication.
         var replacements: [(range: NSRange, text: String)] = []
@@ -44,19 +43,48 @@ public enum SQLAssist {
                 let candidate = significant[index - 2]
                 if candidate.kind == .identifier || candidate.kind == .quotedIdentifier {
                     qualifier = IntelliSenseCatalog.unquote(candidate.text)
-                    start = candidate.start
+                    // dbo.Customers.* is replaced whole, schema and all.
+                    var first = index - 2
+                    while first >= 2, significant[first - 1].kind == .punctuation,
+                          significant[first - 1].text == ".",
+                          LocalSources.isName(significant[first - 2]) {
+                        first -= 2
+                    }
+                    start = significant[first].start
                 }
             }
 
+            // The tables of the query the wildcard belongs to, which is not always the
+            // query the caret is in: the ones its own SELECT names outside parentheses.
+            // Not a subquery's, not the outer query's, not an INSERT's target and not
+            // another UNION branch's.
+            guard let select = (statement.lowerBound..<index).last(where: {
+                significant[$0].kind == .keyword && significant[$0].text.uppercased() == "SELECT"
+            }) else { continue }
+            let query = select..<queryEnd(significant, after: select, in: statement)
+            let inScope = IntelliSenseContext.parseSources(significant, in: query,
+                                                           definitions: context.localDefinitions)
+                .filter { $0.path.isEmpty }
             let sources = qualifier.map { name in
-                context.sources.filter {
+                inScope.filter {
                     $0.alias?.caseInsensitiveCompare(name) == .orderedSame
                         || $0.table.caseInsensitiveCompare(name) == .orderedSame
                 }
-            } ?? context.sources
+            } ?? inScope
             guard !sources.isEmpty else { continue }
+            // All or nothing: a CTE, a derived table or another database's table has no
+            // columns here, and expanding the rest would silently drop its columns.
+            let allKnown = sources.allSatisfy { source in
+                let inThisDatabase = source.database
+                    .map { $0.caseInsensitiveCompare(catalog.database) == .orderedSame } ?? true
+                guard source.local == nil, inThisDatabase,
+                      let object = catalog.object(named: source.table, schema: source.schema)
+                else { return false }
+                return !object.columns.isEmpty
+            }
+            guard allKnown else { continue }
 
-            let needsQualifier = context.sources.count > 1
+            let needsQualifier = inScope.count > 1
             var columns: [String] = []
             for source in sources {
                 guard let object = catalog.object(named: source.table, schema: source.schema)
@@ -119,6 +147,28 @@ public enum SQLAssist {
         return false
     }
 
+    /// Where the query whose SELECT is at `select` ends: at the next UNION, EXCEPT or
+    /// INTERSECT branch of its own level, at the parenthesis that closes it, or with
+    /// the statement.
+    private static func queryEnd(_ tokens: [TSQLToken], after select: Int,
+                                 in statement: Range<Int>) -> Int {
+        var depth = 0
+        for cursor in (select + 1)..<statement.upperBound {
+            let token = tokens[cursor]
+            if token.kind == .punctuation {
+                if token.text == "(" { depth += 1 }
+                if token.text == ")" {
+                    if depth == 0 { return cursor }
+                    depth -= 1
+                }
+            } else if depth == 0, token.kind == .keyword,
+                      ["UNION", "EXCEPT", "INTERSECT"].contains(token.text.uppercased()) {
+                return cursor
+            }
+        }
+        return statement.upperBound
+    }
+
     private static func statementRange(_ tokens: [TSQLToken], containing offset: Int) -> Range<Int> {
         var index = 0
         for (position, token) in tokens.enumerated() {
@@ -140,11 +190,15 @@ public enum SQLAssist {
             return character.isLetter ? Character(character.lowercased()) : nil
         })
         if candidate.isEmpty {
-            candidate = String(bare.prefix(1)).lowercased()
+            // No initial is a letter ([1402]), and an alias has to start with one.
+            candidate = "t"
         }
         if candidate.count > 4 { candidate = String(candidate.prefix(4)) }
 
-        let taken = Set(existing.map { $0.lowercased() })
+        var taken = Set(existing.map { $0.lowercased() })
+        // Initials can spell a keyword (AppSettings, OrderNotes, IssueStatus give as, on,
+        // is), which cannot stand bare as an alias: it is numbered like a clash instead.
+        if !SQLIdentifier.isRegular(candidate) { taken.insert(candidate) }
         guard taken.contains(candidate) else { return candidate }
         var suffix = 2
         while taken.contains("\(candidate)\(suffix)") { suffix += 1 }

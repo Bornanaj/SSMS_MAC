@@ -107,9 +107,11 @@ public struct SecurityService: Sendable {
         let info = await session.serverInfo
         // Azure SQL Database has no sys.server_principals worth reading outside master.
         let scope = info.isAzureSQLDatabase ? "master" : nil
+        // is_disabled comes from sys.server_principals: sys.sql_logins only has SQL logins,
+        // so a disabled Windows, group or certificate login would read as enabled.
         let sql = """
         SELECT p.principal_id, p.name, p.type_desc,
-               CAST(ISNULL(l.is_disabled, 0) AS int) AS is_disabled,
+               CAST(ISNULL(p.is_disabled, 0) AS int) AS is_disabled,
                ISNULL(p.default_database_name, N'') AS default_database_name,
                ISNULL(p.default_language_name, N'') AS default_language_name,
                CONVERT(nvarchar(30), p.create_date, 120) AS create_date,
@@ -247,6 +249,11 @@ public struct SecurityService: Sendable {
         case .entraID:
             lines.append("CREATE LOGIN \(quoted) FROM EXTERNAL PROVIDER;")
         }
+        // A failed CREATE (the name already exists, say) does not end the batch, and the
+        // DISABLE and role changes below would then land on the login that was there.
+        // RETURN rather than SET XACT_ABORT ON, which would outlive the script on the
+        // connection it runs on.
+        lines.append("IF @@ERROR <> 0 RETURN;")
 
         if definition.isDisabled {
             lines.append("ALTER LOGIN \(quoted) DISABLE;")
@@ -281,8 +288,10 @@ public struct SecurityService: Sendable {
     public static func changePasswordScriptStatic(login: String, newPassword: String,
                                                   mustChange: Bool, unlock: Bool) -> String {
         var clause = "PASSWORD = \(SQLIdentifier.literal(newPassword))"
+        // MUST_CHANGE and UNLOCK qualify the password, so no comma goes before either
+        // (", UNLOCK" is Msg 102).
         if mustChange { clause += " MUST_CHANGE" }
-        if unlock { clause += ", UNLOCK" }
+        if unlock { clause += " UNLOCK" }
         if mustChange { clause += ", CHECK_POLICY = ON, CHECK_EXPIRATION = ON" }
         return "ALTER LOGIN \(SQLIdentifier.quote(login)) WITH \(clause);"
     }
@@ -386,7 +395,9 @@ public struct SecurityService: Sendable {
         if !defaultSchema.isEmpty {
             clause += " WITH DEFAULT_SCHEMA = \(SQLIdentifier.quote(defaultSchema))"
         }
-        var lines = ["USE \(SQLIdentifier.quote(database));", clause + ";"]
+        // As for a login: a failed CREATE must not hand the roles to an existing user.
+        var lines = ["USE \(SQLIdentifier.quote(database));", clause + ";",
+                     "IF @@ERROR <> 0 RETURN;"]
         for role in roles {
             lines.append("ALTER ROLE \(SQLIdentifier.quote(role)) ADD MEMBER \(quoted);")
         }

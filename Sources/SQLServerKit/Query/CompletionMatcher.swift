@@ -29,6 +29,10 @@ public enum CompletionMatcher {
     }
 
     public static func match(candidate: String, query: String) -> Match? {
+        // `[Fu` is the start of a bracketed name: the bracket quotes it and is no part of
+        // the name, so it matches FullName like `Fu` does.
+        var query = query
+        if query.hasPrefix("[") || query.hasPrefix("\"") { query.removeFirst() }
         guard !query.isEmpty else { return Match(rank: Band.prefix, positions: []) }
 
         let candidateChars = Array(candidate)

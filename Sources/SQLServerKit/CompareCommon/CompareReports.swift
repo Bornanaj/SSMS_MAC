@@ -55,9 +55,11 @@ enum ReportHTML {
         return out
     }
 
+    /// Tested as unicode scalars: Swift reads CRLF as one Character, so `contains("\n")` misses a
+    /// Windows line break and the value would split the row.
     static func csvField(_ text: String) -> String {
-        if text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r") {
-            return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        if text.unicodeScalars.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" }) {
+            return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
         }
         return text
     }

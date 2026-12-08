@@ -173,10 +173,11 @@ struct ObjectExplorerMenu: View {
 
     @ViewBuilder
     private var tableMenu: some View {
-        Button("Select Top 1000 Rows") {
+        // The counts are the ones set in Settings, as SSMS labels these commands.
+        Button("Select Top \(app.settings.scriptSelectTopRows) Rows") {
             Task { await ObjectExplorerActions.selectTopRows(node: node, app: app) }
         }
-        Button("Edit Top 200 Rows") {
+        Button("Edit Top \(DataEditorSheet.rowLimit(setting: app.settings.editTopRows)) Rows") {
             if let server = app.server(for: node), let database = node.database,
                let schema = node.schema, let name = node.name {
                 app.activeSheet = .editData(server.id, database, schema, name)
@@ -226,7 +227,7 @@ struct ObjectExplorerMenu: View {
 
     @ViewBuilder
     private var viewMenu: some View {
-        Button("Select Top 1000 Rows") {
+        Button("Select Top \(app.settings.scriptSelectTopRows) Rows") {
             Task { await ObjectExplorerActions.selectTopRows(node: node, app: app) }
         }
         dependenciesItem

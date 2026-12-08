@@ -23,6 +23,10 @@ final class DataCompareModel: ObservableObject {
     @Published var unmatchedTarget: [DataTableInfo] = []
     @Published private(set) var targetForeignKeys: [DataForeignKeyInfo] = []
     @Published private(set) var comparison: DataComparison?
+    /// The differences on screen were deployed: the target no longer matches them, and their
+    /// script would apply the same changes again (rows compared by a custom key with no unique
+    /// constraint behind it would be inserted twice). A new comparison clears it.
+    @Published private(set) var differencesDeployed = false
     @Published var selectedTableID: String?
     @Published var rowStatus: DataRowStatus = .different
     @Published var onlyDifferingColumns = true
@@ -256,13 +260,14 @@ final class DataCompareModel: ObservableObject {
             let comparer = DataComparer(sourceSession: sourceSession, sourceDatabase: source.endpoint.database,
                                         targetSession: targetSession, targetDatabase: target.endpoint.database,
                                         options: options)
-            let result = try await comparer.compare(mappings, targetForeignKeys: targetForeignKeys) { index, total, name in
-                Task { @MainActor [weak self] in
+            let result = try await comparer.compare(mappings, targetForeignKeys: targetForeignKeys) { [weak self] index, total, name in
+                Task { @MainActor in
                     self?.progress = total > 0 ? Double(index) / Double(total) : 1
                     self?.progressText = name
                 }
             }
             comparison = result
+            differencesDeployed = false
             if selectedTableID == nil || !result.tables.contains(where: { $0.id == selectedTableID }) {
                 selectedTableID = result.tables.first(where: { $0.hasDifferences })?.id ?? result.tables.first?.id
             }
@@ -314,7 +319,7 @@ final class DataCompareModel: ObservableObject {
     }
 
     var hasDeployableDifferences: Bool {
-        tables.contains { $0.isSelected && $0.hasDifferences && $0.error == nil }
+        !differencesDeployed && tables.contains { $0.isSelected && $0.hasDifferences && $0.error == nil }
     }
 
     // MARK: - Deployment
@@ -327,8 +332,13 @@ final class DataCompareModel: ObservableObject {
     func deploy(_ plan: DataSyncPlan, app: AppState,
                 progress: @escaping @Sendable (Int, Int, String) -> Void) async throws -> ScriptRunner.Outcome {
         let session = try await pool.session(for: target.endpoint, app: app)
-        return try await ScriptRunner(session: session, database: target.endpoint.database).run(plan.script,
-                                                                                                progress: progress)
+        let outcome = try await ScriptRunner(session: session, database: target.endpoint.database).run(plan.script,
+                                                                                                       progress: progress)
+        if outcome.succeeded {
+            differencesDeployed = true
+            report("Synchronized. Refresh the comparison before deploying again.")
+        }
+        return outcome
     }
 
     // MARK: - Files

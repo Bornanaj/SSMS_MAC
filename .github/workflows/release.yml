@@ -19,6 +19,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The bundle, the .pkg/.dmg names and the release all take their version from
+      # build-app.sh, so a tag that disagrees would publish files that contradict it.
+      # Stop before the long build. The tag goes through env, not inline in the script,
+      # because a dispatched one is free text.
+      - name: Check the tag matches the app version
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          VERSION="$(sed -nE 's/^VERSION="(.*)"/\1/p' Scripts/build-app.sh)"
+          if [ -z "$VERSION" ] || [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag '$TAG' does not match VERSION=\"$VERSION\" in Scripts/build-app.sh; expected v$VERSION."
+            exit 1
+          fi
+          echo "Releasing $TAG"
+
       - name: Show the toolchain
         run: swift --version
 
@@ -31,8 +46,10 @@ jobs:
       - name: Editor rendering check
         run: swift run ssms-mac --editor-check
 
+      # Universal, because the installer and the README promise Intel Macs as well.
+      # build-app.sh fails if either architecture's slice is missing.
       - name: Assemble the app bundle
-        run: ./Scripts/build-app.sh release
+        run: UNIVERSAL=1 ./Scripts/build-app.sh release
 
       # Everything below is skipped when the Developer ID secrets are absent, so a
       # fork or an unfunded repo still gets a working (unsigned) disk image.
@@ -98,7 +115,9 @@ jobs:
           if [ "$SIGNED" = "true" ]; then
             INSTALL_NOTE="This build is signed and notarized, so it opens normally."
           else
-            INSTALL_NOTE=$'This build is **not notarized**. macOS shows a Gatekeeper prompt on downloaded copies; open it once with **right-click \u2192 Open**, or build from source instead. See \`docs/CODE_SIGNING.md\`.'
+            # Plain single quotes with a literal arrow: $'...' on the runner left \u2192
+            # and \` as written, and both showed up in the v1.7.0 notes.
+            INSTALL_NOTE='This build is **not notarized**. macOS shows a Gatekeeper prompt on downloaded copies; open it once with **right-click → Open**, or build from source instead. See `docs/CODE_SIGNING.md`.'
           fi
           cat > "$RUNNER_TEMP/notes.md" <<NOTES
           ## Install

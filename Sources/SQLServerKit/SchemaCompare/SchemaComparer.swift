@@ -174,8 +174,19 @@ public struct SchemaComparer: Sendable {
                 details: details, isSelected: !identical))
         }
 
+        // A temporal table's history table is created and kept by SYSTEM_VERSIONING. A source
+        // that defines the temporal table without its history table still owns it, so the
+        // target's history table is not "only in the target": dropping it would fail anyway
+        // (Msg 13552), and the temporal table names it.
+        let historyKeys = Set(sourceObjects.compactMap { object -> String? in
+            guard let temporal = object.table?.temporal, let history = temporal.historyTable else { return nil }
+            let schema = mappings.targetSchema(for: temporal.historySchema ?? object.schema)
+            return SchemaObjectKey(type: .table, schema: schema, name: history).matchKey
+        })
+
         for object in target.objects where include(object.key, sourceSide: false) {
-            guard !matchedTargets.contains(object.key.matchKey) else { continue }
+            guard !matchedTargets.contains(object.key.matchKey),
+                  !historyKeys.contains(object.key.matchKey) else { continue }
             let prepared = targetNormalizer.prepared(object)
             differences.append(SchemaDifference(
                 id: "T:" + object.key.matchKey, type: object.type, status: .onlyInTarget,

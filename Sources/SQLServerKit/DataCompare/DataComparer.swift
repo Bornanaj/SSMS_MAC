@@ -87,7 +87,7 @@ public struct DataComparer: Sendable {
         let rules = (keys + compared).map { comparer.rule(for: $0) }
         let keyRules = Array(rules.prefix(keys.count))
 
-        if options.useChecksumComparison {
+        if options.useChecksumComparison, (keys + compared).allSatisfy(Self.isChecksummed) {
             let sourceSum = try await checksum(source, table: mapping.source,
                                                columns: (keys + compared).map(\.sourceColumn), where: mapping.sourceWhere)
             let targetSum = try await checksum(target, table: mapping.target,
@@ -146,6 +146,24 @@ public struct DataComparer: Sendable {
         let trimmed = condition.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { sql += " WHERE " + trimmed }
         return sql
+    }
+
+    /// Base types BINARY_CHECKSUM reads. It silently skips text, ntext, image, xml and CLR types
+    /// such as geography and geometry, so a table whose differences lie only there would
+    /// checksum the same on both sides and be reported identical without its rows being read.
+    /// A column of any type not listed here keeps the table on the row-by-row comparison.
+    private static let checksummedTypes: Set<String> = [
+        "bigint", "int", "smallint", "tinyint", "bit", "decimal", "numeric", "money", "smallmoney", "float",
+        "real", "date", "time", "datetime", "datetime2", "smalldatetime", "datetimeoffset", "char", "varchar",
+        "nchar", "nvarchar", "binary", "varbinary", "uniqueidentifier", "sql_variant", "timestamp", "rowversion"
+    ]
+
+    private static func isChecksummed(_ column: DataColumnMapping) -> Bool {
+        [column.source, column.target].allSatisfy { info in
+            let type = info.baseType.lowercased()
+            let name = type.firstIndex(of: "(").map { String(type[..<$0]) } ?? type
+            return checksummedTypes.contains(name.trimmingCharacters(in: .whitespaces))
+        }
     }
 
     private func checksum(_ connection: TDSConnection, table: DataTableInfo, columns: [String],

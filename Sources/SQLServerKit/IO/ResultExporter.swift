@@ -90,6 +90,34 @@ public struct ResultExporter: Sendable {
         try Self.encode(text, options: options).write(to: url, options: .atomic)
     }
 
+    /// Several result sets in one file, one after another, encoded as a single set would be
+    /// (the byte order mark once, at the start). Only formats a reader still takes that way
+    /// can: a second JSON array, XML root or HTML page after the first leaves a file nothing
+    /// will open, and an Excel workbook is a zip.
+    public func data(resultSets: [(columns: [TDSColumn], rows: [[TDSValue]])], format: ExportFormat,
+                     options: ExportOptions) throws -> Data {
+        let document: String
+        switch format {
+        case .csv, .tsv, .markdown, .sqlInsert: document = ""
+        case .json: document = "A JSON file"
+        case .xml: document = "An XML file"
+        case .html: document = "An HTML page"
+        case .xlsx: document = "An Excel workbook"
+        }
+        guard document.isEmpty else {
+            throw SQLServerError.unsupportedOperation(
+                "\(document) holds one result set. Save each one on its own, or pick CSV, tab delimited, "
+                + "Markdown or INSERT statements to write them all to one file.")
+        }
+        var blocks: [String] = []
+        for (index, set) in resultSets.enumerated() {
+            var perSet = options
+            perSet.tableName = "\(options.tableName)_\(index + 1)"
+            blocks.append(try string(columns: set.columns, rows: set.rows, format: format, options: perSet))
+        }
+        return try Self.encode(blocks.joined(separator: format == .sqlInsert ? "\nGO\n" : "\n\n"), options: options)
+    }
+
     public func string(columns: [TDSColumn], rows: [[TDSValue]], format: ExportFormat,
                        options: ExportOptions) throws -> String {
         let headers = Self.headerNames(columns)
@@ -140,14 +168,18 @@ public struct ResultExporter: Sendable {
     }
 
     /// RFC 4180: quote when the field carries the delimiter, a quote, CR or LF.
+    ///
+    /// The tests look at unicode scalars, as readers do. Swift reads CRLF as one Character, so
+    /// `contains("\n")` misses a Windows line break and the row would split in two; a quote or
+    /// delimiter followed by a combining mark is hidden inside a larger Character the same way.
     private static func csvField(_ text: String, separator: String, quoteAll: Bool) -> String {
         var needsQuotes = quoteAll
         if !needsQuotes {
-            needsQuotes = text.contains("\"") || text.contains("\n") || text.contains("\r")
-                || (!separator.isEmpty && text.contains(separator))
+            needsQuotes = text.unicodeScalars.contains { $0 == "\"" || $0 == "\n" || $0 == "\r" }
+                || (!separator.isEmpty && text.range(of: separator, options: .literal) != nil)
         }
         guard needsQuotes else { return text }
-        return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
     // MARK: - JSON

@@ -368,9 +368,25 @@ struct TableAlterPlanner {
         }
 
         // Statistics.
-        let statistics = match(desired.statistics, actual.statistics, name: { $0.name }, isSystemNamed: { _ in false },
-                               signature: statisticsSignature)
         var statisticsAdds: [String] = []
+        if options.ignoreStatistics {
+            // Not compared, but one that covers a column being altered or dropped makes SQL Server
+            // refuse the change (Msg 5074): it goes first and comes back if its columns remain.
+            for statistic in actual.statistics
+                where !Set(statistic.columns.map { $0.lowercased() }).isDisjoint(with: affected) {
+                drops.append("DROP STATISTICS \(target).\(SQLIdentifier.quote(statistic.name))")
+                let columns = statistic.columns.map { column in
+                    pairing.pairs.first { $0.actual.name.caseInsensitiveCompare(column) == .orderedSame }?.desired.name
+                }
+                if columns.allSatisfy({ $0 != nil }) {
+                    var restored = statistic
+                    restored.columns = columns.compactMap { $0 }
+                    statisticsAdds.append(writer.createStatisticsStatement(restored, on: target))
+                }
+            }
+        }
+        let statistics = match(desired.statistics, options.ignoreStatistics ? [] : actual.statistics,
+                               name: { $0.name }, isSystemNamed: { _ in false }, signature: statisticsSignature)
         for statistic in statistics.removed {
             drops.append("DROP STATISTICS \(target).\(SQLIdentifier.quote(statistic.name))")
         }
@@ -425,7 +441,7 @@ struct TableAlterPlanner {
                 checkAdds.append(wanted)
             }
         }
-        for check in checkDrops { drops.append(writer.dropConstraintStatement(name: check.name, table: target)) }
+        for check in checkDrops { drops.append(writer.dropCheckStatement(check, table: target)) }
 
         // Unique constraints and the primary key.
         let uniques = match(want.uniqueConstraints, have.uniqueConstraints, name: { $0.name },
@@ -455,11 +471,11 @@ struct TableAlterPlanner {
         default: break
         }
         for key in uniqueDrops {
-            drops.append(writer.dropConstraintStatement(name: key.name, table: target))
+            drops.append(writer.dropKeyStatement(key, table: target))
             result.recreatedKeys.append(Set(key.columns.map { $0.name.lowercased() }))
         }
         if let key = primaryKeyDrop {
-            drops.append(writer.dropConstraintStatement(name: key.name, table: target))
+            drops.append(writer.dropKeyStatement(key, table: target))
             result.recreatedKeys.append(Set(key.columns.map { $0.name.lowercased() }))
         }
 
@@ -479,13 +495,13 @@ struct TableAlterPlanner {
             default: differs = true
             }
             if differs || isAffected {
-                if let e = existing { drops.append(writer.dropConstraintStatement(name: e.name, table: target)) }
+                if let e = existing { drops.append(writer.dropDefaultStatement(e, column: pair.actual.name, table: target)) }
                 if let w = wanted { defaultAdds.append((w, pair.desired.name)) }
             }
         }
         for column in pairing.dropped {
             if let constraint = column.defaultConstraint {
-                drops.append(writer.dropConstraintStatement(name: constraint.name, table: target))
+                drops.append(writer.dropDefaultStatement(constraint, column: column.name, table: target))
             }
         }
 
@@ -815,15 +831,14 @@ struct TableAlterPlanner {
         if have.fullTextIndex != nil {
             result.preTransactionBatches.append("DROP FULLTEXT INDEX ON \(current)")
         }
-        // Constraint names are schema-wide, so the old table has to give them up first.
-        for column in have.columns {
-            if let constraint = column.defaultConstraint {
-                batches.append(writer.dropConstraintStatement(name: constraint.name, table: current))
-            }
+        // Constraint names are schema-wide, so the old table has to give them up first. One the
+        // scripts left unnamed has a generated name nothing else wants, and goes with the table.
+        var names: [String] = have.columns.compactMap { $0.defaultConstraint?.name }
+        names += have.checkConstraints.map(\.name) + have.uniqueConstraints.map(\.name)
+        names += [have.primaryKey?.name].compactMap { $0 }
+        for name in names where !name.isEmpty {
+            batches.append(writer.dropConstraintStatement(name: name, table: current))
         }
-        for check in have.checkConstraints { batches.append(writer.dropConstraintStatement(name: check.name, table: current)) }
-        for key in have.uniqueConstraints { batches.append(writer.dropConstraintStatement(name: key.name, table: current)) }
-        if let key = have.primaryKey { batches.append(writer.dropConstraintStatement(name: key.name, table: current)) }
 
         var shell = desired
         shell.table?.primaryKey = nil

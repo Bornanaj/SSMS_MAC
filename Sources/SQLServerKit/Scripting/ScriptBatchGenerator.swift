@@ -76,8 +76,9 @@ public struct ScriptableObject: Sendable, Hashable, Identifiable {
 // MARK: - Batch generator
 
 /// Scripts a whole set of objects in one pass, in an order that can be executed
-/// top to bottom: schemas, tables, then the keys/indexes/triggers that hang off the
-/// tables, then views and functions together in dependency order, then stored procedures.
+/// top to bottom: the DROPs when they are asked for, schemas, tables (after the functions
+/// they call), then the keys/indexes/triggers that hang off the tables, then views and
+/// functions together in dependency order, then stored procedures.
 ///
 /// Per-object DDL is produced by `ScriptGenerator`; this type only decides the order
 /// and stitches the batches together.
@@ -124,22 +125,17 @@ public struct ScriptBatchGenerator: Sendable {
 
         // Views and functions are bound at CREATE time, so they have to follow whatever
         // they reference, and that includes each other: a view can call a function and a
-        // function can read a view. Both kinds are therefore ordered together over one
-        // graph and emitted in that single order. Procedures use deferred name resolution
-        // and can go last.
+        // function can read a view. A table needs the functions its computed columns,
+        // CHECK and DEFAULT constraints call, and follows the tables its foreign keys
+        // reference, so the DROPs, which run in reverse, take a referencing table away
+        // before the one it references. All of it is ordered over one graph. Procedures use
+        // deferred name resolution and can go last.
         let modules: [ScriptableObject] = views + functions
-        let graph: [String: Set<String>] = modules.isEmpty
-            ? [:]
-            : try await moduleDependencies(database: database)
-        let orderedModules: [ScriptableObject] = Self.ordered(modules, dependencies: graph)
-        let moduleTitle: String
-        if views.isEmpty {
-            moduleTitle = "Functions"
-        } else if functions.isEmpty {
-            moduleTitle = "Views"
-        } else {
-            moduleTitle = "Views and functions, in dependency order"
-        }
+        let dependencies: ScriptDependencies = tables.isEmpty && modules.isEmpty
+            ? ScriptDependencies()
+            : try await self.dependencies(database: database)
+        let order = Self.creationOrder(tables: tables, modules: modules,
+                                       dependencies: dependencies.graph)
 
         let total: Int = selected.count
         var done: Int = 0
@@ -149,6 +145,42 @@ public struct ScriptBatchGenerator: Sendable {
         let owners: [String: String] = schemas.isEmpty
             ? [:]
             : try await schemaOwners(database: database)
+
+        // Every object is scripted before anything is written, so the DROPs, which come
+        // first, cover only what this script creates again. Their own DROP is left out of
+        // the objects' scripts: dropped one at a time ahead of their CREATE, a table went
+        // while another still referenced it.
+        var objectOptions: ScriptOptions = options
+        objectOptions.includeDropIfExists = false
+        var texts: [String: String] = [:]
+        var tails: [String: String] = [:]
+        var failed: Set<String> = []
+        for object in schemas + order.leading + order.trailing + procedures {
+            if object.kind == .schema {
+                texts[object.id] = schemaScript(object, owner: owners[object.name] ?? "dbo",
+                                                options: objectOptions)
+            } else {
+                do {
+                    let node: ObjectExplorerNode = explorerNode(for: object, database: database)
+                    let text: String = try await generator.script(node: node, action: .create,
+                                                                  options: objectOptions)
+                    if Self.isTable(object) {
+                        let parts: (core: String, tail: String) = splitTableScript(text)
+                        texts[object.id] = parts.core + "\n"
+                        if !parts.tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            tails[object.id] = parts.tail
+                        }
+                    } else {
+                        texts[object.id] = text + (text.unicodeScalars.last == "\n" ? "" : "\n") + "\n"
+                    }
+                } catch {
+                    texts[object.id] = failureComment(object, error: error)
+                    failed.insert(object.id)
+                }
+            }
+            done += 1
+            progress(Double(done) / Double(total), object.qualifiedName)
+        }
 
         var out: String = ""
         if options.includeDescriptiveHeader {
@@ -160,94 +192,108 @@ public struct ScriptBatchGenerator: Sendable {
             out += "USE \(SQLIdentifier.quote(database))\nGO\n\n"
         }
 
+        // MARK: drops, in the reverse of the order everything is created in
+
+        if options.includeDropIfExists {
+            out += Self.dropStatements(schemas: schemas,
+                                       created: (order.leading + order.trailing + procedures)
+                                           .filter { !failed.contains($0.id) },
+                                       foreignKeys: dependencies.foreignKeys, options: options)
+        }
+
         // MARK: schemas
 
         if !schemas.isEmpty {
-            out += banner("Schemas", options: options)
-            for object in schemas {
-                out += schemaScript(object, owner: owners[object.name] ?? "dbo", options: options)
-                done += 1
-                progress(Double(done) / Double(total), object.qualifiedName)
-            }
+            out += Self.banner("Schemas", options: options)
+            for object in schemas { out += texts[object.id] ?? "" }
             out += "\n"
         }
 
         // MARK: tables, split into the CREATE TABLE batch and everything after it
 
-        var tails: [(object: ScriptableObject, text: String)] = []
-        if !tables.isEmpty {
-            out += banner("Tables", options: options)
-            for object in tables {
-                do {
-                    let node: ObjectExplorerNode = explorerNode(for: object, database: database)
-                    let text: String = try await generator.script(node: node, action: .create,
-                                                                  options: options)
-                    let parts: (core: String, tail: String) = splitTableScript(text)
-                    out += parts.core + "\n"
-                    if !parts.tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        tails.append((object, parts.tail))
-                    }
-                } catch {
-                    out += failureComment(object, error: error)
-                }
-                done += 1
-                progress(Double(done) / Double(total), object.qualifiedName)
-            }
+        if !order.leading.isEmpty {
+            let callsFunctions: Bool = order.leading.contains { !Self.isTable($0) }
+            out += Self.banner(callsFunctions ? "Tables, and the functions they call" : "Tables",
+                               options: options)
+            for object in order.leading { out += texts[object.id] ?? "" }
         }
 
-        if !tails.isEmpty {
-            out += banner("Keys, indexes, constraints and triggers", options: options)
-            for entry in tails {
+        let tailed: [ScriptableObject] = order.leading.filter { tails[$0.id] != nil }
+        if !tailed.isEmpty {
+            out += Self.banner("Keys, indexes, constraints and triggers", options: options)
+            for object in tailed {
                 if options.includeDescriptiveHeader {
-                    let target: String = SQLIdentifier.quote(schema: entry.object.schema,
-                                                             name: entry.object.name)
+                    let target: String = SQLIdentifier.quote(schema: object.schema,
+                                                             name: object.name)
                     out += "/****** \(target) ******/\n"
                 }
-                out += entry.text + "\n"
+                out += (tails[object.id] ?? "") + "\n"
             }
         }
 
         // MARK: views and functions together, then procedures
 
-        out += await moduleSection(moduleTitle, objects: orderedModules, database: database,
-                                   options: options, generator: generator,
-                                   completed: done, total: total, progress: progress)
-        done += orderedModules.count
+        if !order.trailing.isEmpty {
+            let hasViews: Bool = order.trailing.contains { $0.kind == .view }
+            let hasFunctions: Bool = order.trailing.contains { $0.kind != .view }
+            let title: String = !hasViews ? "Functions"
+                : !hasFunctions ? "Views" : "Views and functions, in dependency order"
+            out += Self.banner(title, options: options)
+            for object in order.trailing { out += texts[object.id] ?? "" }
+        }
 
-        out += await moduleSection("Stored procedures", objects: procedures, database: database,
-                                   options: options, generator: generator,
-                                   completed: done, total: total, progress: progress)
-        done += procedures.count
+        if !procedures.isEmpty {
+            out += Self.banner("Stored procedures", options: options)
+            for object in procedures { out += texts[object.id] ?? "" }
+        }
 
         progress(1, "")
         return out
     }
 
-    /// - Parameter completed: how many objects were already scripted before this section,
-    ///   so the shared progress fraction keeps climbing across sections.
-    private func moduleSection(_ title: String, objects: [ScriptableObject], database: String,
-                               options: ScriptOptions, generator: ScriptGenerator,
-                               completed: Int, total: Int,
-                               progress: @escaping @Sendable (Double, String) -> Void)
-        async -> String {
-
-        guard !objects.isEmpty else { return "" }
-        var out: String = banner(title, options: options)
-        for (offset, object) in objects.enumerated() {
-            do {
-                let node: ObjectExplorerNode = explorerNode(for: object, database: database)
-                let text: String = try await generator.script(node: node, action: .create,
-                                                              options: options)
-                out += text
-                if !text.hasSuffix("\n") { out += "\n" }
-                out += "\n"
-            } catch {
-                out += failureComment(object, error: error)
-            }
-            let fraction: Double = Double(completed + offset + 1) / Double(max(total, 1))
-            progress(fraction, object.qualifiedName)
+    /// The block of DROPs that "Script DROP before CREATE" puts ahead of every CREATE. The
+    /// foreign keys between the tables in `created` go first, so that no key, not even one
+    /// of two tables that reference each other, holds a table up; then the objects in the
+    /// reverse of the order they are created in, each before what it depends on; the
+    /// schemas last, once their objects are gone.
+    ///
+    /// - Parameter created: the objects the script creates, in the order it creates them.
+    public static func dropStatements(schemas: [ScriptableObject], created: [ScriptableObject],
+                                      foreignKeys: [ScriptForeignKeyLink],
+                                      options: ScriptOptions) -> String {
+        var out: String = Self.banner("Drops, in reverse dependency order", options: options)
+        let dropped: Set<String> = Set(created.filter(Self.isTable).map {
+            "\($0.schema).\($0.name)"
+        })
+        for key in foreignKeys
+        where dropped.contains("\(key.schema).\(key.table)")
+            && dropped.contains("\(key.referencedSchema).\(key.referencedTable)") {
+            let table: String = SQLIdentifier.quote(schema: key.schema, name: key.table)
+            out += "IF OBJECT_ID(\(SQLIdentifier.literal(table)), N'U') IS NOT NULL\n"
+                + "\tALTER TABLE \(table) DROP CONSTRAINT IF EXISTS \(SQLIdentifier.quote(key.name))\nGO\n"
         }
-        return out
+        for object in created.reversed() {
+            let twoPart: String = SQLIdentifier.quote(schema: object.schema, name: object.name)
+            let target: String = options.schemaQualify ? twoPart : SQLIdentifier.quote(object.name)
+            switch object.kind {
+            case .table, .externalTable:
+                out += "DROP TABLE IF EXISTS \(twoPart)\nGO\n"
+            case .view:
+                out += "DROP VIEW IF EXISTS \(target)\nGO\n"
+            case .storedProcedure:
+                out += "DROP PROCEDURE IF EXISTS \(target)\nGO\n"
+            default:
+                out += "DROP FUNCTION IF EXISTS \(target)\nGO\n"
+            }
+        }
+        for object in schemas.reversed() {
+            out += "DROP SCHEMA IF EXISTS \(SQLIdentifier.quote(object.name))\nGO\n"
+        }
+        return out + "\n"
+    }
+
+    private static func isTable(_ object: ScriptableObject) -> Bool {
+        object.kind == .table || object.kind == .externalTable
     }
 
     // MARK: - Ordering
@@ -267,25 +313,51 @@ public struct ScriptBatchGenerator: Sendable {
     /// a cycle leaves the objects involved in plain name order rather than looping forever.
     public static func ordered(_ items: [ScriptableObject],
                                dependencies: [String: Set<String>]) -> [ScriptableObject] {
-        let sorted: [ScriptableObject] = byName(items)
-        var index: [String: ScriptableObject] = [:]
-        for item in sorted { index[item.qualifiedName.lowercased()] = item }
+        walk(items, from: [byName(items)], dependencies: dependencies).first ?? []
+    }
 
-        var result: [ScriptableObject] = []
+    /// The order Generate Scripts creates tables, views and functions in, over the same
+    /// kind of graph as `ordered`. `leading` holds every table, each after the tables its
+    /// foreign keys reference and the functions it calls, with anything those need in
+    /// turn; `trailing` holds the views and functions no table needs, in dependency order.
+    /// The DROPs run the whole list backwards.
+    public static func creationOrder(tables: [ScriptableObject], modules: [ScriptableObject],
+                                     dependencies: [String: Set<String>])
+        -> (leading: [ScriptableObject], trailing: [ScriptableObject]) {
+        let parts = walk(tables + modules, from: [byName(tables), byName(modules)],
+                         dependencies: dependencies)
+        return (parts[0], parts[1])
+    }
+
+    /// Visits each group of `roots` in turn, depth first, and answers one list per group:
+    /// the objects first reached from that group, each after what it depends on. The graph
+    /// is keyed by lower-cased names, and a case-sensitive database can hold both dbo.V and
+    /// dbo.v, so a key stands for every object with that name rather than the last one.
+    private static func walk(_ items: [ScriptableObject], from roots: [[ScriptableObject]],
+                             dependencies: [String: Set<String>]) -> [[ScriptableObject]] {
+        var index: [String: [ScriptableObject]] = [:]
+        for item in byName(items) { index[item.qualifiedName.lowercased(), default: []].append(item) }
+
         var visited: Set<String> = []
+        var current: [ScriptableObject] = []
 
-        func visit(_ key: String) {
-            guard let object = index[key], !visited.contains(key) else { return }
-            visited.insert(key)
+        func visit(_ object: ScriptableObject) {
+            guard visited.insert(object.id).inserted else { return }
+            let key: String = object.qualifiedName.lowercased()
             let referenced: [String] = dependencies[key].map { Array($0).sorted() } ?? []
-            for other in referenced where !visited.contains(other) {
-                visit(other)
+            for other in referenced {
+                for dependency in index[other] ?? [] { visit(dependency) }
             }
-            result.append(object)
+            current.append(object)
         }
 
-        for item in sorted { visit(item.qualifiedName.lowercased()) }
-        return result
+        var groups: [[ScriptableObject]] = []
+        for group in roots {
+            for object in group { visit(object) }
+            groups.append(current)
+            current = []
+        }
+        return groups
     }
 
     // MARK: - Emitters
@@ -296,9 +368,6 @@ public struct ScriptBatchGenerator: Sendable {
         var out: String = ""
         if options.includeDescriptiveHeader {
             out += "/****** Object:  Schema \(target)    Script Date: \(timestamp()) ******/\n"
-        }
-        if options.includeDropIfExists {
-            out += "DROP SCHEMA IF EXISTS \(target)\nGO\n"
         }
         let create: String = "CREATE SCHEMA \(target) AUTHORIZATION \(SQLIdentifier.quote(owner))"
         if options.includeIfNotExists {
@@ -321,7 +390,7 @@ public struct ScriptBatchGenerator: Sendable {
         return "/* Could not script \(object.kindTitle.lowercased()) \(target): \(reason) */\n\n"
     }
 
-    private func banner(_ title: String, options: ScriptOptions) -> String {
+    private static func banner(_ title: String, options: ScriptOptions) -> String {
         guard options.includeDescriptiveHeader else { return "" }
         return "/****** \(title) ******/\n"
     }
@@ -439,31 +508,70 @@ public struct ScriptBatchGenerator: Sendable {
         return owners
     }
 
-    /// referencing `schema.name` (lowercased) -> everything it references in this database.
-    private func moduleDependencies(database: String) async throws -> [String: Set<String>] {
+    /// The graph `creationOrder` sorts by, referencing `schema.name` (lower-cased) ->
+    /// what it needs in this database before it can be created, and the foreign keys the
+    /// DROPs have to take away first. A scalar or multi-statement function only resolves
+    /// the tables it reads when it runs, so only views, inline functions and schema-bound
+    /// modules need theirs.
+    private func dependencies(database: String) async throws -> ScriptDependencies {
         let sql: String = """
-        SELECT DISTINCT
-            SCHEMA_NAME(o.schema_id) AS referencing_schema, o.name AS referencing_name,
-            SCHEMA_NAME(r.schema_id) AS referenced_schema, r.name AS referenced_name
+        SELECT SCHEMA_NAME(o.schema_id) AS referencing_schema, o.name AS referencing_name,
+               SCHEMA_NAME(r.schema_id) AS referenced_schema, r.name AS referenced_name
         FROM sys.sql_expression_dependencies AS sed
         JOIN sys.objects AS o ON o.object_id = sed.referencing_id
         JOIN sys.objects AS r ON r.object_id = sed.referenced_id
+        LEFT JOIN sys.sql_modules AS m ON m.object_id = o.object_id
         WHERE sed.referencing_class = 1
           AND sed.referenced_id IS NOT NULL
           AND sed.referenced_id <> sed.referencing_id
           AND sed.referenced_database_name IS NULL
           AND o.type IN ('V', 'P', 'FN', 'IF', 'TF')
-          AND r.type IN ('V', 'P', 'FN', 'IF', 'TF')
+          AND (r.type IN ('V', 'P', 'FN', 'IF', 'TF')
+               OR (r.type = 'U' AND (o.type IN ('V', 'IF') OR m.is_schema_bound = 1)))
+        UNION
+        SELECT SCHEMA_NAME(t.schema_id), t.name, SCHEMA_NAME(r.schema_id), r.name
+        FROM sys.sql_expression_dependencies AS sed
+        JOIN sys.objects AS o ON o.object_id = sed.referencing_id
+        JOIN sys.objects AS t
+          ON t.object_id = CASE WHEN o.type = 'U' THEN o.object_id ELSE o.parent_object_id END
+        JOIN sys.objects AS r ON r.object_id = sed.referenced_id
+        WHERE sed.referencing_class = 1
+          AND o.type IN ('U', 'C', 'D')
+          AND t.type = 'U'
+          AND r.type IN ('FN', 'IF', 'TF')
+        UNION
+        SELECT SCHEMA_NAME(c.schema_id), c.name, SCHEMA_NAME(p.schema_id), p.name
+        FROM sys.foreign_keys AS fk
+        JOIN sys.objects AS c ON c.object_id = fk.parent_object_id
+        JOIN sys.objects AS p ON p.object_id = fk.referenced_object_id
+        WHERE fk.parent_object_id <> fk.referenced_object_id;
+
+        SELECT SCHEMA_NAME(c.schema_id) AS table_schema, c.name AS table_name,
+               fk.name AS constraint_name,
+               SCHEMA_NAME(p.schema_id) AS referenced_schema, p.name AS referenced_table
+        FROM sys.foreign_keys AS fk
+        JOIN sys.objects AS c ON c.object_id = fk.parent_object_id
+        JOIN sys.objects AS p ON p.object_id = fk.referenced_object_id
+        WHERE fk.parent_object_id <> fk.referenced_object_id
+        ORDER BY table_schema, table_name, constraint_name;
         """
         let result: TDSQueryResult = try await session.metadataQuery(sql, database: database)
-        let rows: [[String: TDSValue]] = result.resultSets.first?.dictionaries() ?? []
-        var graph: [String: Set<String>] = [:]
-        for row in rows {
+        var dependencies = ScriptDependencies()
+        for row in result.resultSets.first?.dictionaries() ?? [] {
             let from: String = "\(row.string("referencing_schema")).\(row.string("referencing_name"))"
             let to: String = "\(row.string("referenced_schema")).\(row.string("referenced_name"))"
-            graph[from.lowercased(), default: []].insert(to.lowercased())
+            dependencies.graph[from.lowercased(), default: []].insert(to.lowercased())
         }
-        return graph
+        if result.resultSets.count > 1 {
+            dependencies.foreignKeys = result.resultSets[1].dictionaries().map { row in
+                ScriptForeignKeyLink(schema: row.string("table_schema"),
+                                     table: row.string("table_name"),
+                                     name: row.string("constraint_name"),
+                                     referencedSchema: row.string("referenced_schema"),
+                                     referencedTable: row.string("referenced_table"))
+            }
+        }
+        return dependencies
     }
 
     private static func kind(forObjectType type: String) -> ObjectNodeKind? {
@@ -476,5 +584,29 @@ public struct ScriptBatchGenerator: Sendable {
         case "AF": return .aggregateFunction
         default: return nil
         }
+    }
+}
+
+/// What `ScriptBatchGenerator.dependencies(database:)` reads from the catalog.
+private struct ScriptDependencies {
+    var graph: [String: Set<String>] = [:]
+    var foreignKeys: [ScriptForeignKeyLink] = []
+}
+
+/// A foreign key from one table to another, by the names the catalog gives them.
+public struct ScriptForeignKeyLink: Sendable, Hashable {
+    public var schema: String
+    public var table: String
+    public var name: String
+    public var referencedSchema: String
+    public var referencedTable: String
+
+    public init(schema: String, table: String, name: String, referencedSchema: String,
+                referencedTable: String) {
+        self.schema = schema
+        self.table = table
+        self.name = name
+        self.referencedSchema = referencedSchema
+        self.referencedTable = referencedTable
     }
 }

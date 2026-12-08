@@ -41,8 +41,11 @@ struct SettingsView: View {
             TextField("Text shown for NULL", text: $settings.gridNullText)
             TextField("Maximum rows kept in the grid",
                       value: $settings.gridMaxRows, format: .number)
-            TextField("Maximum characters per cell",
-                      value: $settings.gridMaxCharsPerCell, format: .number)
+            // A negative number is stored as 0, which the grid reads as no limit.
+            TextField("Maximum characters per cell (0 = no limit)",
+                      value: Binding(get: { settings.gridMaxCharsPerCell },
+                                     set: { settings.gridMaxCharsPerCell = max(0, $0) }),
+                      format: .number)
         }
         .formStyle(.grouped)
         .padding()

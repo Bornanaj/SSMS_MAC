@@ -327,13 +327,58 @@ public struct TableDesignService: Sendable {
             tail.append(addClause + "\n    PRIMARY KEY CLUSTERED (\(members));")
         }
 
-        // 1. New columns.
-        for column in edited.columns where originalByID[column.id] == nil {
+        // The steps run in this order so that each finds the table the way it needs it: a
+        // name freed by DROP COLUMN or sp_rename can only be taken by a column added after
+        // it (Msg 2705), a table cannot drop its last column before another is added (Msg
+        // 4923), and a default has to be off a column before ALTER COLUMN changes the
+        // column's type (Msg 5074).
+
+        // 1. New columns, except those taking a name that a removal or a rename frees,
+        //    which wait for step 6.
+        let added: [DesignColumn] = edited.columns.filter { originalByID[$0.id] == nil }
+        var freedNames: Set<String> = Set(removed.map { ($0.originalName ?? $0.name).lowercased() })
+        for column in edited.columns {
+            guard let existing = originalByID[column.id] else { continue }
+            let previous: String = existing.originalName ?? existing.name
+            if column.name != previous { freedNames.insert(previous.lowercased()) }
+        }
+        for column in added where !freedNames.contains(column.name.lowercased()) {
             let definition: String = Self.columnDefinition(column, table: original.name)
             body.append("ALTER TABLE \(table) ADD \(definition);")
         }
 
-        // 2. Renames, before anything else refers to the new name.
+        // 2. Defaults in the way: a column cannot be dropped while it owns one, a changed
+        //    one is replaced, and one on a column whose type changes is put back by step
+        //    7. Nothing is renamed yet, so a default looked up by its column uses the
+        //    column's original name.
+        var dynamicDropIndex: Int = 0
+        for column in removed where !column.defaultDefinition.trimmed().isEmpty {
+            dynamicDropIndex += 1
+            body.append(dropDefaultStatement(table: table,
+                                             columnName: column.originalName ?? column.name,
+                                             constraintName: column.defaultConstraintName,
+                                             index: dynamicDropIndex))
+        }
+        for column in edited.columns {
+            guard let existing = originalByID[column.id],
+                  !existing.defaultDefinition.trimmed().isEmpty else { continue }
+            let changed: Bool = Self.normalizedDefault(existing.defaultDefinition)
+                != Self.normalizedDefault(column.defaultDefinition)
+            guard changed || Self.changesType(existing: existing, edited: column) else { continue }
+            dynamicDropIndex += 1
+            body.append(dropDefaultStatement(table: table,
+                                             columnName: existing.originalName ?? existing.name,
+                                             constraintName: existing.defaultConstraintName,
+                                             index: dynamicDropIndex))
+        }
+
+        // 3. Removals.
+        for column in removed {
+            let columnName: String = column.originalName ?? column.name
+            body.append("ALTER TABLE \(table) DROP COLUMN \(SQLIdentifier.quote(columnName));")
+        }
+
+        // 4. Renames, before anything else refers to the new name.
         for column in edited.columns {
             guard let existing = originalByID[column.id] else { continue }
             let previous: String = existing.originalName ?? existing.name
@@ -344,7 +389,7 @@ public struct TableDesignService: Sendable {
                         + "@objtype = N'COLUMN';")
         }
 
-        // 3. Type, nullability and collation.
+        // 5. Type, nullability and collation.
         for column in edited.columns {
             guard let existing = originalByID[column.id],
                   Self.needsAlterColumn(existing: existing, edited: column) else { continue }
@@ -357,22 +402,24 @@ public struct TableDesignService: Sendable {
             body.append("ALTER TABLE \(table) ALTER COLUMN \(definition);")
         }
 
-        // 4. Defaults: drop the old constraint, then add the new one.
-        var dynamicDropIndex: Int = 0
+        // 6. New columns that take a freed name, now that it is free.
+        for column in added where freedNames.contains(column.name.lowercased()) {
+            let definition: String = Self.columnDefinition(column, table: original.name)
+            body.append("ALTER TABLE \(table) ADD \(definition);")
+        }
+
+        // 7. Defaults: the new ones, and the unchanged ones step 2 took off for a type
+        //    change, which go back under the name they had.
         for column in edited.columns {
-            guard let existing = originalByID[column.id] else { continue }
-            let before: String = Self.normalizedDefault(existing.defaultDefinition)
-            let after: String = Self.normalizedDefault(column.defaultDefinition)
-            guard before != after else { continue }
-            if !existing.defaultDefinition.trimmed().isEmpty {
-                dynamicDropIndex += 1
-                body.append(dropDefaultStatement(table: table, columnName: column.name,
-                                                 constraintName: existing.defaultConstraintName,
-                                                 index: dynamicDropIndex))
-            }
-            guard !column.defaultDefinition.trimmed().isEmpty else { continue }
-            let constraint: String = Self.defaultConstraintName(table: original.name,
-                                                                column: column.name)
+            guard let existing = originalByID[column.id],
+                  !column.defaultDefinition.trimmed().isEmpty else { continue }
+            let changed: Bool = Self.normalizedDefault(existing.defaultDefinition)
+                != Self.normalizedDefault(column.defaultDefinition)
+            let retyped: Bool = !existing.defaultDefinition.trimmed().isEmpty
+                && Self.changesType(existing: existing, edited: column)
+            guard changed || retyped else { continue }
+            let constraint: String = (changed ? nil : existing.defaultConstraintName)
+                ?? Self.defaultConstraintName(table: original.name, column: column.name)
             let addClause: String = "ALTER TABLE \(table) ADD CONSTRAINT "
                 + SQLIdentifier.quote(constraint)
             let expression: String = Self.wrappedDefault(column.defaultDefinition)
@@ -381,19 +428,7 @@ public struct TableDesignService: Sendable {
             body.append(addClause + "\n" + forClause)
         }
 
-        // 5. Removals. A column cannot be dropped while it still owns a default.
-        for column in removed {
-            let columnName: String = column.originalName ?? column.name
-            if !column.defaultDefinition.trimmed().isEmpty {
-                dynamicDropIndex += 1
-                body.append(dropDefaultStatement(table: table, columnName: columnName,
-                                                 constraintName: column.defaultConstraintName,
-                                                 index: dynamicDropIndex))
-            }
-            body.append("ALTER TABLE \(table) DROP COLUMN \(SQLIdentifier.quote(columnName));")
-        }
-
-        // 6. Descriptions.
+        // 8. Descriptions.
         for column in edited.columns {
             let existing: DesignColumn? = originalByID[column.id]
             let before: String = existing?.columnDescription ?? ""
@@ -639,6 +674,14 @@ public struct TableDesignService: Sendable {
         return existing.collation.trimmed().lowercased() != edited.collation.trimmed().lowercased()
     }
 
+    /// SQL Server refuses ALTER COLUMN to another data type while a default is bound to
+    /// the column (Msg 5074). A change of nullability or collation is allowed with the
+    /// default in place; a change of length alone is too, but costs no more than a drop
+    /// and re-add when it is treated like any other change of type.
+    private static func changesType(existing: DesignColumn, edited: DesignColumn) -> Bool {
+        existing.typeName.trimmed().lowercased() != edited.typeName.trimmed().lowercased()
+    }
+
     /// A user-defined (alias or CLR) type is written `[schema].[type]`: a bare name only
     /// resolves in the caller's default schema, so ALTER COLUMN would fail with
     /// "Cannot find data type" for a type in any other schema.
@@ -694,8 +737,10 @@ public struct TableDesignService: Sendable {
         text.replacingOccurrences(of: "'", with: "''")
     }
 
-    /// The catalog stores defaults already parenthesised, "((0))". Strip the wrapping so
-    /// a hand typed "0" is not treated as a change.
+    /// The catalog stores defaults already parenthesised, "((0))", with function names in
+    /// lower case. Strip the wrapping and ignore case so a hand typed "0" or "GETDATE()" is
+    /// not treated as a change, but only outside string literals: N'usd' and N'USD' are
+    /// different defaults.
     static func normalizedDefault(_ text: String) -> String {
         var value: String = text.trimmed()
         while value.hasPrefix("("), value.hasSuffix(")"), value.count > 1 {
@@ -703,7 +748,17 @@ public struct TableDesignService: Sendable {
             guard isBalanced(inner) else { break }
             value = inner
         }
-        return value.lowercased()
+        var result: String = ""
+        var inString: Bool = false
+        for character in value {
+            if character == "'" { inString.toggle() }
+            if inString || character == "'" {
+                result.append(character)
+            } else {
+                result += character.lowercased()
+            }
+        }
+        return result
     }
 
     static func wrappedDefault(_ text: String) -> String {

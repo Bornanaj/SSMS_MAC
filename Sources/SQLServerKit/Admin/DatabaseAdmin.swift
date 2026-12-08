@@ -811,7 +811,24 @@ public struct DatabaseAdmin: Sendable {
 
         var statements = ["\(verb)\n    TO \(device)\n    WITH \(options.joined(separator: ", "));"]
         if request.verify {
-            statements.append("RESTORE VERIFYONLY\n    FROM \(device)\n    WITH NOUNLOAD, NOREWIND;")
+            // Without FILE, VERIFYONLY checks backup set 1, which is not the set just written
+            // when it was appended (NOINIT). Its position comes from msdb, as SSMS scripts it,
+            // in one batch because performBackup runs each batch on a connection of its own.
+            let name = SQLIdentifier.literal(request.database)
+            statements.append("""
+            DECLARE @backupSetId int;
+            SELECT @backupSetId = position FROM msdb.dbo.backupset
+            WHERE database_name = \(name)
+              AND backup_set_id = (SELECT MAX(backup_set_id) FROM msdb.dbo.backupset
+                                   WHERE database_name = \(name));
+            IF @backupSetId IS NULL
+                RAISERROR(N'Verify failed. Backup information for database ''%s'' not found.',
+                          16, 1, \(name));
+            ELSE
+                RESTORE VERIFYONLY
+                    FROM \(device)
+                    WITH FILE = @backupSetId, NOUNLOAD, NOREWIND;
+            """)
         }
         return statements
     }
@@ -836,6 +853,31 @@ public struct DatabaseAdmin: Sendable {
         return "RESTORE DATABASE \(SQLIdentifier.quote(database))\n"
             + "    FROM DISK = \(SQLIdentifier.literal(fromPath))\n"
             + "    WITH \(body);"
+    }
+
+    /// Where a file from the backup goes when the database is restored under another name.
+    /// The original path belongs to the source database, and while that is on the server a
+    /// restore onto it fails with Msg 1834. So the file keeps its folder and takes the new
+    /// database's name: the source name in the file name is swapped for the new one, as
+    /// SSMS does, and a file name without it gets the new name in front so it cannot
+    /// collide either.
+    public static func restorePath(for physicalName: String,
+                                   from sourceDatabase: String,
+                                   to targetDatabase: String) -> String {
+        guard !sourceDatabase.isEmpty, !targetDatabase.isEmpty,
+              targetDatabase.caseInsensitiveCompare(sourceDatabase) != .orderedSame else {
+            return physicalName
+        }
+        // A backup taken on Windows records its paths with backslashes.
+        let cut = physicalName.lastIndex { $0 == "/" || $0 == "\\" }
+        let folder = cut.map { String(physicalName[...$0]) } ?? ""
+        let file = cut.map { String(physicalName[physicalName.index(after: $0)...]) }
+            ?? physicalName
+        guard file.range(of: sourceDatabase, options: .caseInsensitive) != nil else {
+            return folder + targetDatabase + "_" + file
+        }
+        return folder + file.replacingOccurrences(of: sourceDatabase, with: targetDatabase,
+                                                  options: .caseInsensitive)
     }
 
     public func readBackupHeader(path: String) async throws -> [RestoreHeaderInfo] {

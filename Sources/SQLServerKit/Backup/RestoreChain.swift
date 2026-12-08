@@ -107,6 +107,9 @@ public enum RestoreChainBuilder {
             return .failure(.pointInTimeTooEarly(fulls.last?.finished))
         }
         var lastError: RestoreChainError = .noFullBackup
+        // The latest chain that gets furthest while stopping short of later log backups, kept in
+        // case no other base reaches them.
+        var partial: RestoreChain?
         for full in usable {
             var bases: [(BackupSetInfo, BackupSetInfo?)] = []
             if let differential = newestDifferential(for: full, notAfter: time, in: sets) {
@@ -115,21 +118,31 @@ public enum RestoreChainBuilder {
             bases.append((full, nil))
             for (base, differential) in bases {
                 switch logsCovering(time, from: base, in: sets) {
-                case .success(let logs):
-                    var chain = RestoreChain(full: full, differential: differential, logs: logs)
-                    if let time, let latest = chain.latestTime, time < latest, !logs.isEmpty {
+                case .success(let found):
+                    var chain = RestoreChain(full: full, differential: differential, logs: found.logs)
+                    if let time, let latest = chain.latestTime, time < latest, !found.logs.isEmpty {
                         chain.stopAt = time
                     }
-                    if let time, logs.isEmpty, let finished = base.finished, time > finished.addingTimeInterval(1) {
+                    if let time, found.logs.isEmpty, let finished = base.finished, time > finished.addingTimeInterval(1) {
                         chain.notes.append("No log backups follow; the database is restored to "
                                            + "\(ServerTime.display(finished)).")
                     }
-                    return .success(chain)
+                    guard found.missesLaterLogs else { return .success(chain) }
+                    // An older full backup, on the fork the database is on now, may still reach them.
+                    let end = chain.steps.last?.finished ?? .distantPast
+                    if partial == nil || end > (partial?.steps.last?.finished ?? .distantPast) {
+                        let restoredTo = chain.latestTime ?? end
+                        chain.notes.append("A log backup after \(ServerTime.display(end)) is missing, so the later "
+                                           + "log backups cannot be applied; the database is restored to "
+                                           + "\(ServerTime.display(restoredTo)).")
+                        partial = chain
+                    }
                 case .failure(let error):
                     lastError = error
                 }
             }
         }
+        if let partial { return .success(partial) }
         return .failure(lastError)
     }
 
@@ -144,8 +157,9 @@ public enum RestoreChainBuilder {
     static func newestDifferential(for full: BackupSetInfo, notAfter time: Date?,
                                    in sets: [BackupSetInfo]) -> BackupSetInfo? {
         guard !full.isCopyOnly else { return nil }
+        // Another tool's virtual-device differential is never chosen: the logs from the full cover it.
         return sets.filter { set in
-            set.isDifferential && !set.isNullDevice && set.databaseBackupLSN == full.checkpointLSN
+            set.isDifferential && !set.isNullDevice && set.deviceType != 7 && set.databaseBackupLSN == full.checkpointLSN
                 && (time.map { (set.finished ?? .distantFuture) <= $0 } ?? true)
         }.max { ($0.finished ?? .distantPast) < ($1.finished ?? .distantPast) }
     }
@@ -164,7 +178,7 @@ public enum RestoreChainBuilder {
         var candidates: [BaseCandidate] = []
         for full in fulls {
             let differentials: [BackupSetInfo] = full.isCopyOnly ? [] : sets.filter {
-                $0.isDifferential && !$0.isNullDevice && $0.databaseBackupLSN == full.checkpointLSN
+                $0.isDifferential && !$0.isNullDevice && $0.deviceType != 7 && $0.databaseBackupLSN == full.checkpointLSN
                     && $0.lastLSN <= lsn
             }.sorted { $0.lastLSN > $1.lastLSN }
             for differential in differentials {
@@ -175,63 +189,101 @@ public enum RestoreChainBuilder {
         return candidates
     }
 
-    /// The log after `base` that continues from it.
-    static func firstLog(after base: BackupSetInfo, in logs: [BackupSetInfo]) -> BackupSetInfo? {
-        logs.filter { $0.firstLSN <= base.lastLSN && $0.lastLSN > base.lastLSN }
-            .min { $0.lastLSN < $1.lastLSN }
-    }
-
     /// Logs that can take part in a chain: not copy-only, not from another tool's virtual
     /// device, and not written to NUL.
     static func regularLogs(_ sets: [BackupSetInfo]) -> [BackupSetInfo] {
         sets.filter { $0.isLog && !$0.isCopyOnly && $0.deviceType != 7 && !$0.isNullDevice }
     }
 
-    /// Contiguous logs from `base` up to and including `target`.
+    /// Whether the full or differential backup `set` can be followed by `log`, which covers its
+    /// last LSN: the log starts or ends on the recovery fork the backup was taken on. A full
+    /// backup taken on a fork that a restore WITH RECOVERY later abandoned can have the same
+    /// LSNs as the new fork's logs without being followed by them. Backups without fork IDs are
+    /// not checked.
+    static func isOnFork(_ log: BackupSetInfo, of set: BackupSetInfo) -> Bool {
+        guard !set.lastRecoveryForkID.isEmpty, !log.firstRecoveryForkID.isEmpty else { return true }
+        return log.firstRecoveryForkID == set.lastRecoveryForkID || log.lastRecoveryForkID == set.lastRecoveryForkID
+    }
+
+    /// Every log a restore from `base` can go on to, in the order they are reached, with the log
+    /// before each on its path. The first logs cover the base's last LSN; each later one starts
+    /// where the one before it ends. After a restore WITH RECOVERY two logs continue from the
+    /// same LSN, the last one taken before it on the abandoned fork and the first one taken after
+    /// it, and both are followed; callers pick by where each leads. Every log is reached once,
+    /// so empty log backups (first LSN = last LSN) cannot loop.
+    static func reachableLogs(from base: BackupSetInfo,
+                              in pool: [BackupSetInfo]) -> (logs: [BackupSetInfo], previous: [Int: BackupSetInfo]) {
+        let byFirstLSN = Dictionary(grouping: pool, by: \.firstLSN)
+        var reached: [BackupSetInfo] = pool.filter {
+            $0.firstLSN <= base.lastLSN && $0.lastLSN > base.lastLSN && isOnFork($0, of: base)
+        }
+        var seen = Set(reached.map(\.id))
+        var previous: [Int: BackupSetInfo] = [:]
+        var index = 0
+        while index < reached.count {
+            let current = reached[index]
+            index += 1
+            for next in byFirstLSN[current.lastLSN] ?? [] where !seen.contains(next.id) {
+                seen.insert(next.id)
+                previous[next.id] = current
+                reached.append(next)
+            }
+        }
+        return (reached, previous)
+    }
+
+    /// The logs from the first one after the base up to and including `log`.
+    static func path(to log: BackupSetInfo, previous: [Int: BackupSetInfo]) -> [BackupSetInfo] {
+        var path: [BackupSetInfo] = [log]
+        while let before = previous[path[path.count - 1].id] { path.append(before) }
+        return path.reversed()
+    }
+
+    /// Contiguous logs from `base` up to and including `target`, on the forks that lead to it.
     static func logs(from base: BackupSetInfo, through target: BackupSetInfo,
                      in sets: [BackupSetInfo]) -> Result<[BackupSetInfo], RestoreChainError> {
         var pool = regularLogs(sets)
         if target.isCopyOnly { pool.append(target) }
-        guard var current = firstLog(after: base, in: pool) else {
-            return .failure(.brokenLogChain(after: base.finished))
+        let reach = reachableLogs(from: base, in: pool)
+        if reach.logs.contains(where: { $0.id == target.id }) {
+            return .success(path(to: target, previous: reach.previous))
         }
-        var chain: [BackupSetInfo] = [current]
-        while current.id != target.id {
-            if current.lastLSN >= target.lastLSN { return .failure(.brokenLogChain(after: current.finished)) }
-            guard let next = pool.filter({ $0.firstLSN == current.lastLSN && $0.id != current.id })
-                .min(by: { $0.lastLSN < $1.lastLSN }) else {
-                return .failure(.brokenLogChain(after: current.finished))
-            }
-            current = next
-            chain.append(current)
-        }
-        return .success(chain)
+        let last = reach.logs.filter { $0.lastLSN < target.lastLSN }.max { $0.lastLSN < $1.lastLSN }
+        return .failure(.brokenLogChain(after: (last ?? base).finished))
     }
 
-    /// Contiguous logs from `base` until one reaches `time` (or until the chain ends).
-    static func logsCovering(_ time: Date?, from base: BackupSetInfo,
-                             in sets: [BackupSetInfo]) -> Result<[BackupSetInfo], RestoreChainError> {
-        if let time, let finished = base.finished, time <= finished { return .success([]) }
+    /// Contiguous logs from `base` until one reaches `time`, or to the newest log they reach when
+    /// `time` is nil. A latest chain also says whether newer log backups exist that it cannot reach.
+    static func logsCovering(_ time: Date?, from base: BackupSetInfo, in sets: [BackupSetInfo])
+        -> Result<(logs: [BackupSetInfo], missesLaterLogs: Bool), RestoreChainError> {
+        if let time, let finished = base.finished, time <= finished { return .success(([], false)) }
         let pool = regularLogs(sets)
-        guard var current = firstLog(after: base, in: pool) else {
-            if time == nil { return .success([]) }
-            let later = pool.contains { ($0.finished ?? .distantPast) > (base.finished ?? .distantPast) }
-            return later ? .failure(.brokenLogChain(after: base.finished)) : .success([])
-        }
-        var chain: [BackupSetInfo] = [current]
-        while true {
-            let end: Date = current.lastValidRestoreTime ?? current.finished ?? .distantPast
-            if let time, end >= time { return .success(chain) }
-            guard let next = pool.filter({ $0.firstLSN == current.lastLSN && $0.id != current.id })
-                .min(by: { $0.lastLSN < $1.lastLSN }) else {
-                if time == nil { return .success(chain) }
-                let later = pool.contains { ($0.finished ?? .distantPast) > end }
-                return later ? .failure(.brokenLogChain(after: current.finished))
-                    : .failure(.pointInTimeNotCovered(latest: end))
+        let reach = reachableLogs(from: base, in: pool)
+        func end(_ log: BackupSetInfo) -> Date { log.lastValidRestoreTime ?? log.finished ?? .distantPast }
+        func finished(_ set: BackupSetInfo) -> Date { set.finished ?? .distantPast }
+        guard let time else {
+            // The newest log the base leads to; on the fork the database is on now when it was
+            // restored WITH RECOVERY, since the abandoned fork's logs are all older. msdb keeps
+            // whole seconds, and a tail is often taken in the same second as the log before it,
+            // so the later LSN breaks a tie.
+            guard let last = reach.logs.max(by: { (finished($0), $0.lastLSN) < (finished($1), $1.lastLSN) }) else {
+                return .success(([], pool.contains { finished($0) > finished(base) }))
             }
-            current = next
-            chain.append(current)
+            return .success((path(to: last, previous: reach.previous), pool.contains { finished($0) > finished(last) }))
         }
+        // The abandoned fork's logs end before the restore that left it and the new fork's after
+        // it, so the log that reaches `time` first is on the fork that was live at that time.
+        if let covering = reach.logs.filter({ end($0) >= time })
+            .min(by: { (end($0), $0.lastLSN) < (end($1), $1.lastLSN) }) {
+            return .success((path(to: covering, previous: reach.previous), false))
+        }
+        guard let furthest = reach.logs.max(by: { (end($0), $0.lastLSN) < (end($1), $1.lastLSN) }) else {
+            let later = pool.contains { finished($0) > finished(base) }
+            return later ? .failure(.brokenLogChain(after: base.finished)) : .success(([], false))
+        }
+        let later = pool.contains { finished($0) > finished(furthest) }
+        return later ? .failure(.brokenLogChain(after: furthest.finished))
+            : .failure(.pointInTimeNotCovered(latest: end(furthest)))
     }
 }
 
@@ -299,7 +351,7 @@ public struct BackupMediaReader: Sendable {
         }
         var sets: [BackupSetInfo] = []
         let groups = Dictionary(grouping: labels, by: \.mediaSetID)
-        for (media, members) in groups.sorted(by: { $0.key < $1.key }) {
+        for (mediaIndex, (_, members)) in groups.sorted(by: { $0.key < $1.key }).enumerated() {
             let count = members.first?.familyCount ?? 1
             // One file per stripe is enough; a mirror's copy of the same stripe is interchangeable.
             var stripes: [Int: String] = [:]
@@ -314,7 +366,7 @@ public struct BackupMediaReader: Sendable {
             }
             let ordered: [String] = (1...count).compactMap { stripes[$0] }
             do {
-                sets.append(contentsOf: try await headers(files: ordered, mediaKey: media))
+                sets.append(contentsOf: try await headers(files: ordered, mediaIndex: mediaIndex))
             } catch {
                 problems.append("\(ordered.joined(separator: ", ")): \(ScriptRunner.describe(error))")
             }
@@ -322,12 +374,13 @@ public struct BackupMediaReader: Sendable {
         return ReadResult(sets: sets, problems: problems)
     }
 
-    func headers(files: [String], mediaKey: String) async throws -> [BackupSetInfo] {
+    func headers(files: [String], mediaIndex: Int) async throws -> [BackupSetInfo] {
         let result = try await query("RESTORE HEADERONLY FROM \(Self.fromClause(files));")
         let rows = result.resultSets.first?.dictionaries() ?? []
         return rows.map { row in
             let position = row.int("Position", default: 1)
-            var info = BackupSetInfo(id: Self.syntheticID(mediaKey, position), database: row.string("DatabaseName"),
+            var info = BackupSetInfo(id: Self.syntheticID(mediaIndex: mediaIndex, position: position),
+                                     database: row.string("DatabaseName"),
                                      typeCode: Self.typeCode(row.int("BackupType")), position: position,
                                      firstLSN: LSN(row.string("FirstLSN")), lastLSN: LSN(row.string("LastLSN")),
                                      checkpointLSN: LSN(row.string("CheckpointLSN")),
@@ -354,13 +407,12 @@ public struct BackupMediaReader: Sendable {
         }
     }
 
-    /// Files have no backup_set_id; a stable number from the media set and position stands in.
-    static func syntheticID(_ media: String, _ position: Int) -> Int {
-        var hash: UInt64 = 1469598103934665603
-        for byte in media.utf8 {
-            hash = (hash ^ UInt64(byte)) &* 1099511628211
-        }
-        return -Int((hash % 1_000_000_000) * 100 + UInt64(position % 100))
+    /// Files have no backup_set_id; a number from the media set's place among those read and the
+    /// set's position stands in. The list, the selection and the chain find sets by it, so every
+    /// set read together needs its own: each media set gets 2^32 numbers, and a position in a
+    /// backup file is a smallint, so no two sets can share one, however many a file holds.
+    static func syntheticID(mediaIndex: Int, position: Int) -> Int {
+        -((mediaIndex + 1) * 4_294_967_296 + position)
     }
 
     /// HEADERONLY's numeric BackupType as msdb's letter.

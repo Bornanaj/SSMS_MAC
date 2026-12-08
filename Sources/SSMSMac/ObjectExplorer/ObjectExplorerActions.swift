@@ -15,7 +15,8 @@ enum ObjectExplorerActions {
                                                         table: name, top: app.settings.scriptSelectTopRows)
             let tab = await app.newQueryTab(server: server, database: database, text: sql)
             tab.title = "\(schema).\(name)"
-            tab.isDirty = false
+            // Clean only if nothing was typed into it while it connected.
+            if tab.text == sql { tab.isDirty = false }
             tab.execute()
         } catch {
             app.statusMessage = "Could not script the query: \(error)"
@@ -31,7 +32,8 @@ enum ObjectExplorerActions {
             let sql = try await generator.script(node: node, action: action, options: options)
             let tab = await app.newQueryTab(server: server, database: node.database, text: sql)
             tab.title = "\(node.displayPath) (\(action.menuTitle))"
-            tab.isDirty = false
+            // Clean only if nothing was typed into it while it connected.
+            if tab.text == sql { tab.isDirty = false }
         } catch {
             app.statusMessage = "Scripting failed: \(error)"
         }

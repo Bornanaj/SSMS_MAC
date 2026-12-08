@@ -194,9 +194,18 @@ public struct SchemaScriptWriter: Sendable {
         }
         var with: [String] = []
         let compression = table.dataCompression.uppercased()
+        // A clustered key written inside CREATE TABLE is the table itself, and the comparison
+        // gives it the table's compression; naming it on both is Msg 7711 ("specified more
+        // than once"), so the key's own WITH carries it.
+        let clusteredKeys = [table.primaryKey].compactMap { $0 } + table.uniqueConstraints
+        let keyCarriesCompression = clusteredKeys.contains {
+            $0.isClustered && !$0.options.dataCompression.isEmpty
+                && $0.options.dataCompression.uppercased() != "NONE"
+        }
         // Columnstore compression belongs to the clustered columnstore index, which is created
         // after the table; CREATE TABLE only accepts NONE, ROW and PAGE.
-        if compression != "NONE", !compression.isEmpty, !compression.hasPrefix("COLUMNSTORE") {
+        if compression != "NONE", !compression.isEmpty, !compression.hasPrefix("COLUMNSTORE"),
+           !keyCarriesCompression {
             with.append("DATA_COMPRESSION = \(compression)")
         }
         if table.isMemoryOptimized {
@@ -316,7 +325,11 @@ public struct SchemaScriptWriter: Sendable {
         }
         text += "FOREIGN KEY (" + key.columns.map(SQLIdentifier.quote).joined(separator: ", ") + ")"
         text += " REFERENCES " + SQLIdentifier.quote(schema: key.referencedSchema, name: key.referencedTable)
-        text += " (" + key.referencedColumns.map(SQLIdentifier.quote).joined(separator: ", ") + ")"
+        // No columns: the referenced table's primary key, which T-SQL writes without a list
+        // (`()` is a syntax error).
+        if !key.referencedColumns.isEmpty {
+            text += " (" + key.referencedColumns.map(SQLIdentifier.quote).joined(separator: ", ") + ")"
+        }
         if key.deleteAction.uppercased() != "NO ACTION", !key.deleteAction.isEmpty {
             text += " ON DELETE \(key.deleteAction.uppercased())"
         }
@@ -343,6 +356,91 @@ public struct SchemaScriptWriter: Sendable {
 
     public func dropConstraintStatement(name: String, table: String) -> String {
         "ALTER TABLE \(table) DROP CONSTRAINT \(SQLIdentifier.quote(name))"
+    }
+
+    // A constraint a script did not name has a name SQL Server made up, which only the database
+    // knows (a scripts folder or snapshot of one has none). Its drop finds it when the script runs.
+
+    public func dropDefaultStatement(_ constraint: DefaultConstraintDefinition, column: String,
+                                     table: String) -> String {
+        guard constraint.name.isEmpty else { return dropConstraintStatement(name: constraint.name, table: table) }
+        let object = "OBJECT_ID(\(SQLIdentifier.literal(table)))"
+        return dropUnnamedConstraintStatement(
+            table: table, description: "default of column \(SQLIdentifier.quote(column))",
+            catalog: "sys.default_constraints",
+            conditions: ["c.parent_column_id = COLUMNPROPERTY(\(object), \(SQLIdentifier.literal(column)), 'ColumnId')"])
+    }
+
+    public func dropKeyStatement(_ key: KeyConstraintDefinition, table: String) -> String {
+        guard key.name.isEmpty else { return dropConstraintStatement(name: key.name, table: table) }
+        if key.isPrimaryKey {
+            return dropUnnamedConstraintStatement(table: table, description: "primary key",
+                                                  catalog: "sys.key_constraints", conditions: ["c.type = 'PK'"])
+        }
+        // A unique constraint is known by its key columns, in order.
+        let keyColumns = "sys.index_columns AS ic WHERE ic.object_id = c.parent_object_id "
+            + "AND ic.index_id = c.unique_index_id"
+        var conditions = ["c.type = 'UQ'",
+                          "(SELECT COUNT(*) FROM \(keyColumns) AND ic.key_ordinal > 0) = \(key.columns.count)"]
+        for (offset, column) in key.columns.enumerated() {
+            conditions.append("EXISTS (SELECT 1 FROM \(keyColumns) AND ic.key_ordinal = \(offset + 1) "
+                              + "AND COL_NAME(ic.object_id, ic.column_id) = \(SQLIdentifier.literal(column.name)))")
+        }
+        return dropUnnamedConstraintStatement(
+            table: table, description: "unique constraint on (\(indexColumnList(key.columns)))",
+            catalog: "sys.key_constraints", conditions: conditions)
+    }
+
+    public func dropCheckStatement(_ check: CheckConstraintDefinition, table: String) -> String {
+        guard check.name.isEmpty else { return dropConstraintStatement(name: check.name, table: table) }
+        // Known by its definition, compared without the spaces, brackets and parentheses SQL
+        // Server adds when it stores one.
+        var stored = "c.definition"
+        for character in ["N' '", "NCHAR(9)", "NCHAR(13)", "NCHAR(10)", "N'['", "N']'", "N'('", "N')'"] {
+            stored = "REPLACE(\(stored), \(character), N'')"
+        }
+        // By scalar, removing exactly what the REPLACEs do ("\r\n" is one Character).
+        let removed = Set(" \t\r\n[]()".unicodeScalars)
+        var written = String.UnicodeScalarView()
+        written.append(contentsOf: check.definition.lowercased().unicodeScalars.filter { !removed.contains($0) })
+        return dropUnnamedConstraintStatement(
+            table: table, description: "check constraint \(Self.parenthesized(check.definition))",
+            catalog: "sys.check_constraints",
+            conditions: ["c.is_system_named = 1", "LOWER(\(stored)) = \(SQLIdentifier.literal(String(written)))"])
+    }
+
+    public func dropForeignKeyStatement(_ key: ForeignKeyDefinition, table: String) -> String {
+        guard key.name.isEmpty else { return dropConstraintStatement(name: key.name, table: table) }
+        // Known by the table it references and its columns, in order.
+        let referenced = SQLIdentifier.quote(schema: key.referencedSchema, name: key.referencedTable)
+        var conditions = ["c.referenced_object_id = OBJECT_ID(\(SQLIdentifier.literal(referenced)))",
+                          "(SELECT COUNT(*) FROM sys.foreign_key_columns AS fc WHERE fc.constraint_object_id = c.object_id) "
+                          + "= \(key.columns.count)"]
+        for (offset, column) in key.columns.enumerated() {
+            conditions.append("EXISTS (SELECT 1 FROM sys.foreign_key_columns AS fc WHERE fc.constraint_object_id = "
+                              + "c.object_id AND fc.constraint_column_id = \(offset + 1) AND "
+                              + "COL_NAME(fc.parent_object_id, fc.parent_column_id) = \(SQLIdentifier.literal(column)))")
+        }
+        return dropUnnamedConstraintStatement(
+            table: table, description: "foreign key (\(key.columns.map(SQLIdentifier.quote).joined(separator: ", "))) "
+                + "referencing \(referenced)",
+            catalog: "sys.foreign_keys", conditions: conditions)
+    }
+
+    /// One batch: the name is looked up in `catalog` (aliased `c`) among the table's constraints,
+    /// and the deployment stops if none matches, as it would for a named one that is missing.
+    private func dropUnnamedConstraintStatement(table: String, description: String, catalog: String,
+                                                conditions: [String]) -> String {
+        let filter = (["c.parent_object_id = OBJECT_ID(\(SQLIdentifier.literal(table)))"] + conditions)
+            .joined(separator: " AND ")
+        // RAISERROR reads % as a format specification.
+        let message = "The unnamed \(description) of \(table) was not found, so it cannot be dropped."
+            .replacingOccurrences(of: "%", with: "%%")
+        return "DECLARE @name sysname = (SELECT TOP (1) c.name FROM \(catalog) AS c WHERE \(filter))\n"
+            + "DECLARE @sql nvarchar(max) = \(SQLIdentifier.literal("ALTER TABLE \(table) DROP CONSTRAINT ")) "
+            + "+ QUOTENAME(@name)\n"
+            + "IF @sql IS NULL RAISERROR (\(SQLIdentifier.literal(message)), 16, 1)\n"
+            + "ELSE EXEC sp_executesql @sql"
     }
 
     public func changeTrackingStatement(target: String, enable: Bool, trackColumns: Bool) -> String {

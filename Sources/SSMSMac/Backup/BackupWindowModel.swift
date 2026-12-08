@@ -137,6 +137,9 @@ final class BackupWindowModel: ObservableObject {
     private var clockOffset: TimeInterval = 0
     private var refreshTimer: Timer?
     private var progressTimer: Timer?
+    /// Counts the servers picked: only the latest pick's answer is applied, so a slow server
+    /// picked first cannot replace the state of the one picked after it.
+    private var connectGeneration = 0
 
     var serverNow: Date { Date().addingTimeInterval(clockOffset) }
     var serverName: String { capabilities?.serverName ?? profile?.displayName ?? "" }
@@ -171,15 +174,23 @@ final class BackupWindowModel: ObservableObject {
     }
 
     func connect(_ profile: ConnectionProfile, app: AppState) async {
+        connectGeneration += 1
+        let generation = connectGeneration
         self.profile = profile
         isLoading = true
         statusIsError = false
         statusText = "Connecting to \(profile.displayName)…"
-        defer { isLoading = false }
+        defer { if generation == connectGeneration { isLoading = false } }
+        var opened: SQLServerSession?
         do {
             let endpoint = CompareEndpoint(kind: .database, connection: profile, database: "master")
             let session = try await pool.session(for: endpoint, app: app)
+            opened = session
             let capabilities = try await BackupCapabilityProbe(session: session).probe()
+            guard generation == connectGeneration else {
+                await discard(session, app: app)
+                return
+            }
             guard capabilities.canBackUp else {
                 throw SQLServerError.unsupportedOperation("Azure SQL Database manages its own backups; "
                                                           + "use point-in-time restore in the Azure portal.")
@@ -189,12 +200,24 @@ final class BackupWindowModel: ObservableObject {
             if let serverTime = capabilities.serverTime { clockOffset = serverTime.timeIntervalSince(Date()) }
             selectedDatabase = nil
             await refresh()
+            guard generation == connectGeneration else { return }
             startTimers()
         } catch {
+            guard generation == connectGeneration else {
+                if let opened { await discard(opened, app: app) }
+                return
+            }
             session = nil
             capabilities = nil
             report(ScriptRunner.describeError(error), isError: true)
         }
+    }
+
+    /// Closes the session a replaced pick opened, unless it is still in use: the main window's
+    /// connection, or the one this window is on now. The pool opens a new one if it is picked again.
+    private func discard(_ stale: SQLServerSession, app: AppState) async {
+        guard stale !== session, !app.servers.contains(where: { $0.session === stale }) else { return }
+        await stale.close()
     }
 
     // MARK: Refresh
@@ -203,25 +226,30 @@ final class BackupWindowModel: ObservableObject {
         guard let session else { return }
         let reader = BackupHistoryReader(session: session)
         let since = serverNow.addingTimeInterval(-Double(preferences.historyDays) * 86_400)
+        let hasAgent = capabilities?.hasAgent == true
         do {
             async let databases = reader.databases()
             async let activities = reader.activity(since: since)
             let loadedDatabases = try await databases
             let loadedActivities = try await activities
+            let loadedProgress = (try? await reader.inProgress()) ?? []
+            let loadedJobs = hasAgent ? ((try? await BackupJobManager(session: session).jobs()) ?? []) : nil
+            let loadedShipping = (try? await LogShippingMonitor(session: session).status()) ?? []
+            // Another server may have been picked while this one answered.
+            guard session === self.session else { return }
             self.databases = loadedDatabases
             self.activities = loadedActivities + localActivities()
             self.activities.sort { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
-            inProgress = (try? await reader.inProgress()) ?? []
-            if capabilities?.hasAgent == true {
-                jobs = (try? await BackupJobManager(session: session).jobs()) ?? []
-            }
-            logShipping = (try? await LogShippingMonitor(session: session).status()) ?? []
+            inProgress = loadedProgress
+            if let loadedJobs { jobs = loadedJobs }
+            logShipping = loadedShipping
             lastRefresh = Date()
             if !statusIsError || statusText.hasPrefix("Connecting") {
                 statusText = summaryText
                 statusIsError = false
             }
         } catch {
+            guard session === self.session else { return }
             report(ScriptRunner.describeError(error), isError: true)
         }
     }
@@ -229,6 +257,7 @@ final class BackupWindowModel: ObservableObject {
     func refreshProgress() async {
         guard let session else { return }
         let items = (try? await BackupHistoryReader(session: session).inProgress()) ?? []
+        guard session === self.session else { return }
         let finished = !inProgress.isEmpty && items.count < inProgress.count
         inProgress = items
         if finished { await refresh() }

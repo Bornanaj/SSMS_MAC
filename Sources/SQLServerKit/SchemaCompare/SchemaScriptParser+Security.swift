@@ -133,6 +133,7 @@ extension SchemaScriptParser {
                                               isClustered: index.kind == .clustered, columns: index.columns))
             }
         }
+        Self.markPrimaryKeyNotNull(&table)
         var memoryOptimized = false
         if cursor.accept("WITH"), cursor.word() == "(" {
             memoryOptimized = cursor.optionList()["MEMORY_OPTIMIZED"].map(Self.firstWord) == "ON"

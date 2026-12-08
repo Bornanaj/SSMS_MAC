@@ -82,7 +82,9 @@ public struct SchemaScriptParser {
         }
         var result: [String] = []
         for (offset, start) in starts.enumerated() {
-            let from = tokens[start].start
+            // A module starts its batch, and SQL Server stores the whole batch as its definition,
+            // header comments before CREATE included; so does the catalog reader.
+            let from = offset == 0 && moduleStarts.contains(start) ? 0 : tokens[start].start
             let to: Int = offset + 1 < starts.count ? tokens[starts[offset + 1]].start : utf16.count
             var text = String(decoding: utf16[from..<to], as: UTF16.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -466,7 +468,8 @@ public struct SchemaScriptParser {
     }
 
     static func preview(_ text: String) -> String {
-        let line = text.split(separator: "\n").first.map(String.init) ?? text
+        // isNewline, as "\r\n" (a script saved on Windows) is one Character, not "\n".
+        let line = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
         return String(line.prefix(100))
     }
 
@@ -513,6 +516,18 @@ public struct SchemaScriptParser {
                 result[key] = object
                 break
             }
+        }
+        // `REFERENCES t` without a column list references t's primary key, and the catalog lists
+        // its columns; the referenced table may come from any file, so this waits until now.
+        for key in result.keys.sorted() {
+            guard var table = result[key]?.table,
+                  table.foreignKeys.contains(where: { $0.referencedColumns.isEmpty }) else { continue }
+            for position in table.foreignKeys.indices where table.foreignKeys[position].referencedColumns.isEmpty {
+                if let primaryKey = result[table.foreignKeys[position].referencedKey.matchKey]?.table?.primaryKey {
+                    table.foreignKeys[position].referencedColumns = primaryKey.columns.map(\.name)
+                }
+            }
+            result[key]?.table = table
         }
         var output: [SchemaObject] = order.compactMap { result[$0] }
         output = resolveReferences(output)

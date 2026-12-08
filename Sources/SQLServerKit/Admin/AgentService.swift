@@ -59,6 +59,12 @@ public struct AgentJobStep: Sendable, Hashable, Identifiable {
     public var databaseName: String
     public var onSuccessAction: String
     public var onFailAction: String
+    /// msdb's codes behind the two texts above (1 quit with success, 2 quit with failure,
+    /// 3 next step, 4 go to the step id), which scripting the job needs.
+    public var onSuccessActionCode: Int
+    public var onSuccessStepID: Int
+    public var onFailActionCode: Int
+    public var onFailStepID: Int
     public var retryAttempts: Int
     public var lastRunOutcome: String
     public var lastRunAt: String
@@ -227,6 +233,7 @@ public struct AgentService: Sendable {
                    WHEN 3 THEN N'Go to next step'
                    WHEN 4 THEN N'Go to step ' + CAST(s.on_fail_step_id AS nvarchar(10))
                    ELSE N'' END AS on_fail,
+               s.on_success_action, s.on_success_step_id, s.on_fail_action, s.on_fail_step_id,
                s.retry_attempts,
                ISNULL(CASE s.last_run_outcome
                         WHEN 0 THEN N'Failed' WHEN 1 THEN N'Succeeded'
@@ -251,6 +258,10 @@ public struct AgentService: Sendable {
                 databaseName: row.string("database_name"),
                 onSuccessAction: row.string("on_success"),
                 onFailAction: row.string("on_fail"),
+                onSuccessActionCode: row.int("on_success_action"),
+                onSuccessStepID: row.int("on_success_step_id"),
+                onFailActionCode: row.int("on_fail_action"),
+                onFailStepID: row.int("on_fail_step_id"),
                 retryAttempts: row.int("retry_attempts"),
                 lastRunOutcome: row.string("last_outcome"),
                 lastRunAt: row.string("last_run"))
@@ -373,6 +384,12 @@ public struct AgentService: Sendable {
             lines.append("     @subsystem = \(SQLIdentifier.literal(step.subsystem)),")
             lines.append("     @command = \(SQLIdentifier.literal(step.command)),")
             lines.append("     @database_name = \(SQLIdentifier.literal(step.databaseName)),")
+            // sp_add_jobstep defaults to quit with success, so without the flow every
+            // recreated job would stop after its first step.
+            lines.append("     @on_success_action = \(step.onSuccessActionCode),")
+            lines.append("     @on_success_step_id = \(step.onSuccessStepID),")
+            lines.append("     @on_fail_action = \(step.onFailActionCode),")
+            lines.append("     @on_fail_step_id = \(step.onFailStepID),")
             lines.append("     @retry_attempts = \(step.retryAttempts);")
         }
 

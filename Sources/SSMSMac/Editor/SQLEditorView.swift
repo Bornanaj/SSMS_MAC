@@ -285,7 +285,10 @@ struct SQLEditorView: NSViewRepresentable {
         /// the tab is shown and parking the previous tab's view otherwise.
         func show(_ tab: QueryTab, focus: Bool) {
             guard let container else { return }
-            if let previous = textView, previous !== tab.editorTextView { park() }
+            if let previous = textView, previous !== tab.editorTextView {
+                park()
+                retire(previous)
+            }
             self.tab = tab
             let savedOrigin = tab.editorScrollOrigin
             isRestoringScroll = true
@@ -356,6 +359,27 @@ struct SQLEditorView: NSViewRepresentable {
         private func park() {
             guard let container, container.scrollView.documentView === textView else { return }
             tab.editorScrollOrigin = container.scrollView.contentView.bounds.origin
+        }
+
+        /// Cuts a parked editor off from the window, so only the visible tab is edited.
+        ///
+        /// The find bar belongs to the scroll view but answers to the text view that
+        /// opened it: left up, it went on searching and replacing in the hidden script.
+        /// And a parked view that still reported here had its edits written into the
+        /// visible tab's text and filed in that tab's undo history. Only what this
+        /// coordinator still owns is touched; a newer wrapper may have adopted the view.
+        private func retire(_ previous: SQLTextView) {
+            guard let container else { return }
+            let scrollView = container.scrollView
+            if scrollView.documentView === previous, scrollView.isFindBarVisible {
+                let hide = NSMenuItem()
+                hide.tag = NSTextFinder.Action.hideFindInterface.rawValue
+                previous.performTextFinderAction(hide)
+            }
+            if previous.delegate === self {
+                previous.delegate = nil
+                previous.sqlDelegate = nil
+            }
         }
 
         func applyWordWrap(_ wordWrap: Bool) {

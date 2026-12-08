@@ -247,8 +247,9 @@ struct SchemaDeploymentSheet: View {
         Toggle("I have backed up the target database, or do not need to", isOn: $confirmed)
             .toggleStyle(.checkbox)
         HStack {
+            // Once deployed, the same script would run the same changes again.
             Button("Deploy Now") { deploy() }
-                .disabled(!confirmed || runner.isRunning || plan == nil)
+                .disabled(!confirmed || runner.isRunning || model.differencesDeployed || plan == nil)
             if runner.isRunning {
                 ProgressView(value: runner.fraction).frame(width: 200)
                 Text(runner.current).font(.caption).foregroundStyle(.secondary).lineLimit(1)

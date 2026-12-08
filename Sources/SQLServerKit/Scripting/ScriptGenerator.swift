@@ -49,6 +49,13 @@ public struct ScriptGenerator: Sendable {
             }
 
         case .storedProcedure, .scalarFunction, .tableValuedFunction, .aggregateFunction, .trigger:
+            // Programmability ▸ Database Triggers holds DDL triggers, which belong to the
+            // database rather than a schema: OBJECT_ID never finds them and DROP TRIGGER
+            // needs ON DATABASE. A DML trigger always carries its table's schema.
+            if node.kind == .trigger, (node.schema ?? "").isEmpty {
+                return try await databaseTriggerScript(database: database, name: name,
+                                                       action: action, options: options)
+            }
             return try await moduleScript(database: database, schema: schema, name: name,
                                           kind: node.kind, action: action, options: options)
 
@@ -145,6 +152,7 @@ public struct ScriptGenerator: Sendable {
         let properties = options.scriptExtendedProperties
             ? try await loadExtendedProperties(database: database, schema: schema, table: table)
             : []
+        let storage = try await loadTableStorage(database: database, schema: schema, table: table)
 
         let target = qualified(schema: schema, name: table, options: options)
         var out = ""
@@ -168,11 +176,26 @@ public struct ScriptGenerator: Sendable {
             lines.append("\t" + Self.keyConstraintDefinition(key))
         }
         out += lines.joined(separator: ",\n")
-        out += "\n) ON \(SQLIdentifier.quote(tableFilegroup(indexes: indexes, keys: keys)))\n"
-        if columns.contains(where: { $0.isLob }) {
+        out += "\n) ON \(Self.dataSpaceClause(storage.dataSpace, partitionColumn: storage.partitionColumn))\n"
+        // A partitioned table keeps its large values with its partitions, and TEXTIMAGE_ON
+        // is an error next to a partition scheme.
+        if columns.contains(where: { $0.isLob }), storage.partitionColumn == nil {
             out += "TEXTIMAGE_ON \(SQLIdentifier.quote("PRIMARY"))\n"
         }
+        // A heap's compression belongs to the table; a clustered index or key carries its
+        // own in its WITH clause.
+        let heapCompression = storage.dataCompression.uppercased()
+        if storage.isHeap, heapCompression == "ROW" || heapCompression == "PAGE" {
+            out += "WITH (DATA_COMPRESSION = \(heapCompression))\n"
+        }
         out += "GO\n"
+
+        // CREATE TABLE builds every key enabled. A disabled clustered key is left that way:
+        // disabling it takes the whole table offline, and nothing after it could run.
+        for key in keys where key.isDisabled && !key.isClustered
+            && (options.scriptPrimaryKey || !key.isPrimaryKey) {
+            out += "\nALTER INDEX \(SQLIdentifier.quote(key.name)) ON \(target) DISABLE\nGO\n"
+        }
 
         // A clustered columnstore index is created on the finished table here as well:
         // CREATE TABLE has no form that builds one inline.
@@ -200,8 +223,17 @@ public struct ScriptGenerator: Sendable {
         if options.scriptTriggers {
             for trigger in try await loadTriggerDefinitions(database: database, schema: schema,
                                                             table: table) {
+                let definition = Self.renamedModuleDefinition(trigger.definition, schema: schema,
+                                                              name: trigger.name, table: table,
+                                                              schemaQualified: options.schemaQualify)
                 out += "\n" + Self.setOptionsHeader(for: trigger, options: options)
-                    + trigger.definition + "\nGO\n"
+                    + definition + "\nGO\n"
+                if trigger.isDisabled {
+                    out += "DISABLE TRIGGER \(qualified(schema: schema, name: trigger.name, options: options)) "
+                        + "ON \(target)\nGO\n"
+                }
+                out += Self.setOptionsFooter(ansiNulls: trigger.usesAnsiNulls,
+                                             quotedIdentifier: trigger.usesQuotedIdentifier)
             }
         }
 
@@ -250,8 +282,45 @@ public struct ScriptGenerator: Sendable {
             + "IGNORE_DUP_KEY = \(onOff(key.ignoreDupKey)), ALLOW_ROW_LOCKS = \(onOff(key.allowRowLocks)), "
             + "ALLOW_PAGE_LOCKS = \(onOff(key.allowPageLocks))"
         if key.fillFactor > 0 { text += ", FILLFACTOR = \(key.fillFactor)" }
-        text += ") ON \(SQLIdentifier.quote(key.filegroup))"
+        let compression = key.dataCompression.uppercased()
+        if compression == "ROW" || compression == "PAGE" {
+            text += ", DATA_COMPRESSION = \(compression)"
+        }
+        text += ") ON \(dataSpaceClause(key.filegroup, partitionColumn: key.partitionColumn))"
         return text
+    }
+
+    /// "Script Index as" for the index behind a PRIMARY KEY or UNIQUE constraint. The
+    /// constraint owns that index: DROP INDEX is refused for it (Msg 3723), and CREATE INDEX
+    /// would leave the table without the constraint, so both go through ALTER TABLE.
+    public static func keyConstraintStatement(_ key: ScriptKeyConstraint, schema: String,
+                                              table: String, action: ScriptAction,
+                                              options: ScriptOptions) -> String {
+        let target = qualifiedName(schema: schema, name: table, options: options)
+        if action == .drop {
+            return "ALTER TABLE \(target) DROP CONSTRAINT \(SQLIdentifier.quote(key.name))\nGO\n"
+        }
+        var text = ""
+        if options.includeIfNotExists {
+            text += "IF NOT EXISTS (SELECT * FROM sys.indexes WHERE object_id = "
+                + "OBJECT_ID(\(SQLIdentifier.literal(target))) AND name = "
+                + "\(SQLIdentifier.literal(key.name)))\n"
+        }
+        text += "ALTER TABLE \(target) ADD \(keyConstraintDefinition(key))\nGO\n"
+        // As in a table script, a disabled clustered key is not disabled again.
+        if key.isDisabled, !key.isClustered {
+            text += "ALTER INDEX \(SQLIdentifier.quote(key.name)) ON \(target) DISABLE\nGO\n"
+        }
+        return text
+    }
+
+    /// The target of an ON clause: `[filegroup]`, or `[scheme]([column])` for a table or
+    /// index on a partition scheme.
+    static func dataSpaceClause(_ dataSpace: String, partitionColumn: String?) -> String {
+        guard let partitionColumn, !partitionColumn.isEmpty else {
+            return SQLIdentifier.quote(dataSpace)
+        }
+        return SQLIdentifier.quote(dataSpace) + "(" + SQLIdentifier.quote(partitionColumn) + ")"
     }
 
     /// `CREATE … INDEX` for one index, in the form its type needs: rowstore, columnstore,
@@ -282,7 +351,7 @@ public struct ScriptGenerator: Sendable {
             + "ALLOW_ROW_LOCKS = \(onOff(index.allowRowLocks)), "
             + "ALLOW_PAGE_LOCKS = \(onOff(index.allowPageLocks))"
         if index.fillFactor > 0 { lockOptions += ", FILLFACTOR = \(index.fillFactor)" }
-        let filegroup = " ON \(SQLIdentifier.quote(index.filegroup))\nGO\n"
+        let filegroup = " ON \(dataSpaceClause(index.filegroup, partitionColumn: index.partitionColumn))\nGO\n"
 
         switch index.type {
         case 1, 2:
@@ -371,6 +440,12 @@ public struct ScriptGenerator: Sendable {
             return text + "-- Index \(name) on \(target) (sys.indexes.type \(index.type)) "
                 + "is not scripted.\n"
         }
+        // CREATE INDEX always builds the index, so one that is disabled is disabled again,
+        // except a clustered one: disabling it takes the whole table offline, and nothing
+        // after it could run.
+        if index.isDisabled, !index.isClustered {
+            text += "ALTER INDEX \(name) ON \(target) DISABLE\nGO\n"
+        }
         return text
     }
 
@@ -405,12 +480,6 @@ public struct ScriptGenerator: Sendable {
             text += ", @level2type = N'COLUMN', @level2name = N'\(escapedLiteral(column))'"
         }
         return text + "\nGO\n"
-    }
-
-    private func tableFilegroup(indexes: [ScriptIndex], keys: [ScriptKeyConstraint]) -> String {
-        keys.first(where: { $0.isClustered })?.filegroup
-            ?? indexes.first(where: { $0.isClustered })?.filegroup
-            ?? "PRIMARY"
     }
 
     private func dropTableScript(schema: String, table: String) -> String {
@@ -484,42 +553,200 @@ public struct ScriptGenerator: Sendable {
 
         if action == .drop {
             return try await header(kind: label, schema: schema, name: name, options: options)
-                + "DROP \(dropKeyword(kind)) IF EXISTS \(target)\nGO\n"
+                + "DROP \(Self.dropKeyword(kind)) IF EXISTS \(target)\nGO\n"
         }
 
         guard let module = try await moduleDefinition(database: database, schema: schema,
                                                       name: name) else {
             throw SQLServerError.objectNotFound("\(schema).\(name)")
         }
-        let definition = module.definition
 
-        var out = try await header(kind: label, schema: schema, name: name, options: options)
-        out += Self.setOptionsHeader(for: module, options: options)
+        let out = try await header(kind: label, schema: schema, name: name, options: options)
+        return out + (try Self.moduleStatement(
+            definition: module.definition, schema: schema, name: name, kind: kind,
+            action: action, options: options, ansiNulls: module.usesAnsiNulls,
+            quotedIdentifier: module.usesQuotedIdentifier,
+            triggerTable: module.parentName.isEmpty ? nil : module.parentName,
+            isDisabled: module.isDisabled))
+    }
 
+    /// The batches that create (or alter) a module from the text `sys.sql_modules` holds
+    /// for it, with what that text does not say itself: the SET options it was compiled
+    /// under, the name the object has now, a trigger that is disabled, and both options
+    /// put back to ON afterwards. Needs no connection, so it can be checked without a server.
+    ///
+    /// - Parameter triggerTable: the table or view a DML trigger is on, which shares the
+    ///   trigger's schema.
+    public static func moduleStatement(definition: String, schema: String, name: String,
+                                       kind: ObjectNodeKind, action: ScriptAction,
+                                       options: ScriptOptions, ansiNulls: Bool = true,
+                                       quotedIdentifier: Bool = true, triggerTable: String? = nil,
+                                       isDisabled: Bool = false) throws -> String {
+        let target = qualifiedName(schema: schema, name: name, options: options)
+        let text = renamedModuleDefinition(definition, schema: schema, name: name,
+                                           table: triggerTable,
+                                           schemaQualified: options.schemaQualify)
+        var disable: String?
+        if kind == .trigger, isDisabled, let triggerTable {
+            disable = "DISABLE TRIGGER \(target) ON "
+                + "\(qualifiedName(schema: schema, name: triggerTable, options: options))\nGO\n"
+        }
+        return try moduleBatches(
+            text: text, action: action, options: options, ansiNulls: ansiNulls,
+            quotedIdentifier: quotedIdentifier,
+            drop: "DROP \(dropKeyword(kind)) IF EXISTS \(target)\nGO\n",
+            existenceTest: "SELECT * FROM sys.objects WHERE object_id = "
+                + "OBJECT_ID(N'\(target.replacingOccurrences(of: "'", with: "''"))')",
+            disable: disable)
+    }
+
+    /// Shared by schema-scoped modules and DDL triggers, which differ only in how they are
+    /// named, dropped, found and disabled.
+    private static func moduleBatches(text: String, action: ScriptAction, options: ScriptOptions,
+                                      ansiNulls: Bool, quotedIdentifier: Bool, drop: String,
+                                      existenceTest: String, disable: String?) throws -> String {
+        var out = setOptionsHeader(ansiNulls: ansiNulls, quotedIdentifier: quotedIdentifier,
+                                   options: options)
         switch action {
         case .alter:
-            out += ScriptGenerator.rewriteLeadingCreate(definition, to: "ALTER")
+            out += ScriptGenerator.rewriteLeadingCreate(text, to: "ALTER")
         case .dropAndCreate:
-            out += "DROP \(dropKeyword(kind)) IF EXISTS \(target)\nGO\n"
-            out += definition
+            out += drop
+            out += text
         case .create:
             if options.includeDropIfExists {
-                out += "DROP \(dropKeyword(kind)) IF EXISTS \(target)\nGO\n"
+                out += drop
             }
             if options.includeIfNotExists {
-                out += "IF NOT EXISTS (SELECT * FROM sys.objects "
-                    + "WHERE object_id = OBJECT_ID(N'\(escaped(target))'))\n"
+                out += "IF NOT EXISTS (\(existenceTest))\n"
                     + "\tEXEC dbo.sp_executesql @statement = N'"
-                    + definition.replacingOccurrences(of: "'", with: "''") + "'\n"
-                return out + "GO\n"
+                    + text.replacingOccurrences(of: "'", with: "''") + "'\n"
+            } else {
+                out += text
             }
-            out += definition
         default:
             throw SQLServerError.unsupportedOperation("\(action.menuTitle) is not available here.")
         }
 
-        if !out.hasSuffix("\n") { out += "\n" }
-        return out + "GO\n"
+        // Checked by scalar: text saved on Windows ends in CR LF, which Swift reads as one
+        // Character that is not "\n".
+        if out.unicodeScalars.last != "\n" { out += "\n" }
+        out += "GO\n"
+        // ALTER TRIGGER leaves a disabled trigger disabled; one created anew starts enabled.
+        if action != .alter, let disable { out += disable }
+        return out + setOptionsFooter(ansiNulls: ansiNulls, quotedIdentifier: quotedIdentifier)
+    }
+
+    /// Programmability ▸ Database Triggers: a DDL trigger is found by name among the
+    /// database's triggers (parent_class 0) and dropped and disabled ON DATABASE.
+    private func databaseTriggerScript(database: String, name: String, action: ScriptAction,
+                                       options: ScriptOptions) async throws -> String {
+        let target = SQLIdentifier.quote(name)
+        let drop = "DROP TRIGGER IF EXISTS \(target) ON DATABASE\nGO\n"
+        var out = ""
+        if options.includeDescriptiveHeader {
+            out += "/****** Object:  DdlTrigger \(target)    Script Date: \(timestamp()) ******/\n"
+        }
+        if action == .drop { return out + drop }
+
+        let sql = """
+        SELECT CONVERT(nvarchar(max), m.definition) AS definition,
+               m.uses_ansi_nulls, m.uses_quoted_identifier,
+               CAST(tr.is_disabled AS int) AS is_disabled
+        FROM sys.triggers AS tr
+        JOIN sys.sql_modules AS m ON m.object_id = tr.object_id
+        WHERE tr.parent_class = 0 AND tr.name = \(SQLIdentifier.literal(name))
+        """
+        let result = try await session.metadataQuery(sql, database: database)
+        guard let row = result.resultSets.first?.dictionaries().first else {
+            throw SQLServerError.objectNotFound(name)
+        }
+        let module = ScriptModuleDefinition(row: row)
+        guard !module.definition.isEmpty else { throw SQLServerError.objectNotFound(name) }
+        return out + (try Self.moduleBatches(
+            text: module.definition, action: action, options: options,
+            ansiNulls: module.usesAnsiNulls, quotedIdentifier: module.usesQuotedIdentifier,
+            drop: drop,
+            existenceTest: "SELECT * FROM sys.triggers WHERE parent_class = 0 AND name = "
+                + SQLIdentifier.literal(name),
+            disable: module.isDisabled ? "DISABLE TRIGGER \(target) ON DATABASE\nGO\n" : nil))
+    }
+
+    /// `sys.sql_modules` keeps a module's text as it was written: `sp_rename` and
+    /// `ALTER SCHEMA … TRANSFER` do not touch it, so the name after CREATE can be one the
+    /// object no longer has, and running the script would create or alter another object.
+    /// That name, and the table after a DML trigger's ON, are replaced by the current ones
+    /// when they differ; a name that still matches is left as it was written.
+    ///
+    /// - Parameter table: the table or view a DML trigger is on, in the trigger's schema.
+    /// - Parameter schemaQualified: whether the script names objects with their schema;
+    ///   without it only the last part of a name is compared, and a replacement has one part.
+    public static func renamedModuleDefinition(_ definition: String, schema: String, name: String,
+                                               table: String? = nil,
+                                               schemaQualified: Bool = true) -> String {
+        let tokens = TSQLLexer().significantTokens(definition)
+        func isWord(_ index: Int, _ word: String) -> Bool {
+            index < tokens.count
+                && (tokens[index].kind == .keyword || tokens[index].kind == .identifier)
+                && tokens[index].text.caseInsensitiveCompare(word) == .orderedSame
+        }
+        guard isWord(0, "CREATE") else { return definition }
+        var index = isWord(1, "OR") && isWord(2, "ALTER") ? 3 : 1
+        guard ["PROCEDURE", "PROC", "FUNCTION", "VIEW", "TRIGGER"].contains(where: { isWord(index, $0) })
+        else { return definition }
+        index += 1
+
+        var replacements: [(range: NSRange, text: String)] = []
+        // Reads the dotted name that starts at `start` and notes a replacement when it is
+        // not `parts`; answers the index of the token after the name.
+        func replaceName(at start: Int, with parts: [String]) -> Int? {
+            guard let found = dottedName(tokens, from: start) else { return nil }
+            let expected = schemaQualified ? parts : Array(parts.suffix(1))
+            let matches = schemaQualified ? found.parts == expected : found.parts.last == expected.last
+            if !matches {
+                let last = tokens[found.end]
+                let range = NSRange(location: tokens[start].start,
+                                    length: last.start + last.length - tokens[start].start)
+                replacements.append((range, expected.map(SQLIdentifier.quote).joined(separator: ".")))
+            }
+            return found.end + 1
+        }
+        guard let next = replaceName(at: index, with: [schema, name]) else { return definition }
+        if let table, isWord(next, "ON") {
+            _ = replaceName(at: next + 1, with: [schema, table])
+        }
+
+        // Later ranges first, so the offsets of the earlier ones still hold.
+        var result = definition as NSString
+        for replacement in replacements.reversed() {
+            result = result.replacingCharacters(in: replacement.range,
+                                                with: replacement.text) as NSString
+        }
+        return result as String
+    }
+
+    /// The unquoted parts of a dotted name (`p`, `dbo.p`, `[dbo].[p]`) that starts at
+    /// `tokens[start]`, and the index of its last token.
+    private static func dottedName(_ tokens: [TSQLToken], from start: Int)
+        -> (parts: [String], end: Int)? {
+        let nameKinds: Set<TSQLTokenKind> = [.identifier, .quotedIdentifier, .keyword,
+                                             .dataType, .builtInFunction]
+        guard start < tokens.count, nameKinds.contains(tokens[start].kind) else { return nil }
+        func unquoted(_ token: TSQLToken) -> String {
+            guard token.kind == .quotedIdentifier, token.text.count >= 2 else { return token.text }
+            let inner = String(token.text.dropFirst().dropLast())
+            return token.text.hasPrefix("[")
+                ? inner.replacingOccurrences(of: "]]", with: "]")
+                : inner.replacingOccurrences(of: "\"\"", with: "\"")
+        }
+        var parts = [unquoted(tokens[start])]
+        var end = start
+        while end + 2 < tokens.count, tokens[end + 1].text == ".",
+              nameKinds.contains(tokens[end + 2].kind) {
+            parts.append(unquoted(tokens[end + 2]))
+            end += 2
+        }
+        return (parts, end)
     }
 
     /// Turn `CREATE PROCEDURE` / `CREATE OR ALTER PROCEDURE` into `ALTER PROCEDURE`,
@@ -588,6 +815,14 @@ public struct ScriptGenerator: Sendable {
         let indexes = try await loadIndexes(database: database, schema: schema, table: table)
         guard let match = indexes.first(where: { $0.name == index }) else {
             throw SQLServerError.objectNotFound(index)
+        }
+        if match.isConstraint {
+            let keys = try await loadKeyConstraints(database: database, schema: schema, table: table)
+            guard let key = keys.first(where: { $0.name == index }) else {
+                throw SQLServerError.objectNotFound(index)
+            }
+            return Self.keyConstraintStatement(key, schema: schema, table: table, action: action,
+                                               options: options)
         }
         let target = qualified(schema: schema, name: table, options: options)
         switch action {
@@ -716,10 +951,15 @@ public struct ScriptGenerator: Sendable {
         let sql = """
         SELECT kc.name, kc.type, i.index_id, i.is_padded, i.fill_factor, i.ignore_dup_key,
                i.allow_row_locks, i.allow_page_locks, i.type_desc,
-               ISNULL(fg.name, N'PRIMARY') AS filegroup_name
+               CAST(i.is_disabled AS int) AS is_disabled,
+               ISNULL(ds.name, N'PRIMARY') AS filegroup_name,
+               \(Self.partitionColumnSQL) AS partition_column,
+               ISNULL(p.data_compression_desc, N'NONE') AS data_compression
         FROM sys.key_constraints AS kc
         JOIN sys.indexes AS i ON i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id
-        LEFT JOIN sys.filegroups AS fg ON fg.data_space_id = i.data_space_id
+        LEFT JOIN sys.data_spaces AS ds ON ds.data_space_id = i.data_space_id
+        LEFT JOIN sys.partitions AS p ON p.object_id = i.object_id AND p.index_id = i.index_id
+             AND p.partition_number = 1
         WHERE kc.parent_object_id = \(objectID)
         ORDER BY kc.type DESC, kc.name;
 
@@ -738,9 +978,58 @@ public struct ScriptGenerator: Sendable {
                 ignoreDupKey: row.bool("ignore_dup_key"),
                 allowRowLocks: row.bool("allow_row_locks", default: true),
                 allowPageLocks: row.bool("allow_page_locks", default: true),
-                filegroup: row.string("filegroup_name", default: "PRIMARY")
+                filegroup: row.string("filegroup_name", default: "PRIMARY"),
+                dataCompression: row.string("data_compression", default: "NONE"),
+                partitionColumn: Self.nonEmpty(row.string("partition_column")),
+                isDisabled: row.bool("is_disabled")
             )
         }
+    }
+
+    /// The partitioning column of index `i` when its data space `ds` is a partition scheme,
+    /// else an empty string. A partition scheme is not a filegroup: joining
+    /// sys.filegroups found nothing for it, and the ON clause fell back to PRIMARY.
+    private static let partitionColumnSQL = """
+        ISNULL((SELECT TOP (1) pc.name
+                FROM sys.index_columns AS pic
+                JOIN sys.columns AS pc ON pc.object_id = pic.object_id
+                     AND pc.column_id = pic.column_id
+                WHERE ds.type = 'PS' AND pic.object_id = i.object_id
+                  AND pic.index_id = i.index_id AND pic.partition_ordinal = 1), N'')
+        """
+
+    private static func nonEmpty(_ text: String) -> String? {
+        text.isEmpty ? nil : text
+    }
+
+    /// Where the table's rows live, from its heap (index 0) or clustered index (index 1):
+    /// the filegroup or partition scheme, and a heap's compression. Data spaces other than
+    /// a filegroup or partition scheme (memory-optimized data) keep the PRIMARY this
+    /// scripter has always written for them.
+    private func loadTableStorage(database: String, schema: String,
+                                  table: String) async throws -> ScriptTableStorage {
+        let sql = """
+        SELECT TOP (1) i.index_id,
+               CASE WHEN ds.type IN ('FG', 'PS') THEN ds.name ELSE N'PRIMARY' END AS data_space,
+               \(Self.partitionColumnSQL) AS partition_column,
+               ISNULL(p.data_compression_desc, N'NONE') AS data_compression
+        FROM sys.indexes AS i
+        LEFT JOIN sys.data_spaces AS ds ON ds.data_space_id = i.data_space_id
+        LEFT JOIN sys.partitions AS p ON p.object_id = i.object_id AND p.index_id = i.index_id
+             AND p.partition_number = 1
+        WHERE i.object_id = \(Self.objectIDExpression(schema: schema, name: table))
+          AND i.index_id IN (0, 1)
+        ORDER BY i.index_id
+        """
+        let result = try await session.metadataQuery(sql, database: database)
+        guard let row = result.resultSets.first?.dictionaries().first else {
+            return ScriptTableStorage(dataSpace: "PRIMARY", partitionColumn: nil, isHeap: false,
+                                      dataCompression: "NONE")
+        }
+        return ScriptTableStorage(dataSpace: row.string("data_space", default: "PRIMARY"),
+                                  partitionColumn: Self.nonEmpty(row.string("partition_column")),
+                                  isHeap: row.int("index_id") == 0,
+                                  dataCompression: row.string("data_compression", default: "NONE"))
     }
 
     private func loadIndexes(database: String, schema: String,
@@ -750,8 +1039,10 @@ public struct ScriptGenerator: Sendable {
         SELECT i.name, i.index_id, CAST(i.type AS int) AS index_type, i.is_unique, i.type_desc,
                i.is_padded, i.fill_factor, i.allow_row_locks, i.allow_page_locks,
                i.is_unique_constraint, i.is_primary_key,
+               CAST(i.is_disabled AS int) AS is_disabled,
                ISNULL(i.filter_definition, N'') AS filter_definition,
-               ISNULL(fg.name, N'PRIMARY') AS filegroup_name,
+               ISNULL(ds.name, N'PRIMARY') AS filegroup_name,
+               \(Self.partitionColumnSQL) AS partition_column,
                ISNULL(p.data_compression_desc, N'NONE') AS data_compression,
                CAST(ISNULL(i.compression_delay, 0) AS int) AS compression_delay,
                ISNULL(CAST(xi.xml_index_type AS int), -1) AS xml_index_type,
@@ -766,7 +1057,7 @@ public struct ScriptGenerator: Sendable {
                ISNULL(sit.level_4_grid_desc, N'') AS level_4_grid,
                CAST(ISNULL(sit.cells_per_object, 0) AS int) AS cells_per_object
         FROM sys.indexes AS i
-        LEFT JOIN sys.filegroups AS fg ON fg.data_space_id = i.data_space_id
+        LEFT JOIN sys.data_spaces AS ds ON ds.data_space_id = i.data_space_id
         LEFT JOIN sys.partitions AS p ON p.object_id = i.object_id AND p.index_id = i.index_id
              AND p.partition_number = 1
         LEFT JOIN sys.xml_indexes AS xi ON xi.object_id = i.object_id AND xi.index_id = i.index_id
@@ -824,7 +1115,9 @@ public struct ScriptGenerator: Sendable {
                 dataCompression: row.string("data_compression", default: "NONE"),
                 compressionDelay: row.int("compression_delay"),
                 xml: xml,
-                spatial: spatial
+                spatial: spatial,
+                partitionColumn: Self.nonEmpty(row.string("partition_column")),
+                isDisabled: row.bool("is_disabled")
             )
         }
     }
@@ -943,8 +1236,9 @@ public struct ScriptGenerator: Sendable {
     private func loadTriggerDefinitions(database: String, schema: String,
                                         table: String) async throws -> [ScriptModuleDefinition] {
         let sql = """
-        SELECT CONVERT(nvarchar(max), m.definition) AS definition,
-               m.uses_ansi_nulls, m.uses_quoted_identifier
+        SELECT tr.name, CONVERT(nvarchar(max), m.definition) AS definition,
+               m.uses_ansi_nulls, m.uses_quoted_identifier,
+               CAST(tr.is_disabled AS int) AS is_disabled
         FROM sys.triggers AS tr
         JOIN sys.sql_modules AS m ON m.object_id = tr.object_id
         WHERE tr.parent_id = \(Self.objectIDExpression(schema: schema, name: table))
@@ -959,10 +1253,14 @@ public struct ScriptGenerator: Sendable {
 
     private func moduleDefinition(database: String, schema: String,
                                   name: String) async throws -> ScriptModuleDefinition? {
+        // A DML trigger also brings the table it is on and whether it is disabled.
         let sql = """
         SELECT CONVERT(nvarchar(max), m.definition) AS definition,
-               m.uses_ansi_nulls, m.uses_quoted_identifier
+               m.uses_ansi_nulls, m.uses_quoted_identifier,
+               CAST(ISNULL(tr.is_disabled, 0) AS int) AS is_disabled,
+               ISNULL(OBJECT_NAME(tr.parent_id), N'') AS parent_name
         FROM sys.sql_modules AS m
+        LEFT JOIN sys.triggers AS tr ON tr.object_id = m.object_id AND tr.parent_class = 1
         WHERE m.object_id = \(Self.objectIDExpression(schema: schema, name: name))
         """
         let result = try await session.metadataQuery(sql, database: database)
@@ -1089,6 +1387,15 @@ public struct ScriptGenerator: Sendable {
                          quotedIdentifier: module.usesQuotedIdentifier, options: options)
     }
 
+    /// Puts both options back to ON after a module compiled with either OFF. A SET lasts
+    /// for the rest of the session, so otherwise every later batch of the same script ran
+    /// under OFF: a filtered index then fails (Msg 1934), and a view or procedure scripted
+    /// without a header of its own is compiled with the wrong setting.
+    public static func setOptionsFooter(ansiNulls: Bool, quotedIdentifier: Bool) -> String {
+        guard !ansiNulls || !quotedIdentifier else { return "" }
+        return "SET ANSI_NULLS ON\nGO\nSET QUOTED_IDENTIFIER ON\nGO\n"
+    }
+
     private func moduleLabel(_ kind: ObjectNodeKind) -> String {
         switch kind {
         case .view: return "View"
@@ -1101,7 +1408,7 @@ public struct ScriptGenerator: Sendable {
         }
     }
 
-    private func dropKeyword(_ kind: ObjectNodeKind) -> String {
+    private static func dropKeyword(_ kind: ObjectNodeKind) -> String {
         switch kind {
         case .view: return "VIEW"
         case .storedProcedure: return "PROCEDURE"
@@ -1202,12 +1509,19 @@ public struct ScriptKeyConstraint: Sendable {
     public var ignoreDupKey: Bool
     public var allowRowLocks: Bool
     public var allowPageLocks: Bool
+    /// The filegroup, or the partition scheme when `partitionColumn` is set.
     public var filegroup: String
+    /// `sys.partitions.data_compression_desc` of the key's index, first partition.
+    public var dataCompression: String
+    public var partitionColumn: String?
+    public var isDisabled: Bool
 
     public init(name: String, isPrimaryKey: Bool, isClustered: Bool,
                 columns: [ScriptIndexColumn], padIndex: Bool = false, fillFactor: Int = 0,
                 ignoreDupKey: Bool = false, allowRowLocks: Bool = true,
-                allowPageLocks: Bool = true, filegroup: String = "PRIMARY") {
+                allowPageLocks: Bool = true, filegroup: String = "PRIMARY",
+                dataCompression: String = "NONE", partitionColumn: String? = nil,
+                isDisabled: Bool = false) {
         self.name = name
         self.isPrimaryKey = isPrimaryKey
         self.isClustered = isClustered
@@ -1218,6 +1532,9 @@ public struct ScriptKeyConstraint: Sendable {
         self.allowRowLocks = allowRowLocks
         self.allowPageLocks = allowPageLocks
         self.filegroup = filegroup
+        self.dataCompression = dataCompression
+        self.partitionColumn = partitionColumn
+        self.isDisabled = isDisabled
     }
 }
 
@@ -1271,6 +1588,7 @@ public struct ScriptIndex: Sendable {
     public var fillFactor: Int
     public var allowRowLocks: Bool
     public var allowPageLocks: Bool
+    /// The filegroup, or the partition scheme when `partitionColumn` is set.
     public var filegroup: String
     /// `sys.partitions.data_compression_desc` of the first partition: NONE, ROW, PAGE,
     /// COLUMNSTORE or COLUMNSTORE_ARCHIVE.
@@ -1278,6 +1596,8 @@ public struct ScriptIndex: Sendable {
     public var compressionDelay: Int
     public var xml: XMLOptions?
     public var spatial: SpatialOptions?
+    public var partitionColumn: String?
+    public var isDisabled: Bool
 
     public init(name: String, type: Int, isUnique: Bool = false, isConstraint: Bool = false,
                 keyColumns: [ScriptIndexColumn] = [], includedColumns: [String] = [],
@@ -1285,7 +1605,8 @@ public struct ScriptIndex: Sendable {
                 allowRowLocks: Bool = true, allowPageLocks: Bool = true,
                 filegroup: String = "PRIMARY", dataCompression: String = "NONE",
                 compressionDelay: Int = 0, xml: XMLOptions? = nil,
-                spatial: SpatialOptions? = nil) {
+                spatial: SpatialOptions? = nil, partitionColumn: String? = nil,
+                isDisabled: Bool = false) {
         self.name = name
         self.type = type
         self.isUnique = isUnique
@@ -1302,6 +1623,8 @@ public struct ScriptIndex: Sendable {
         self.compressionDelay = compressionDelay
         self.xml = xml
         self.spatial = spatial
+        self.partitionColumn = partitionColumn
+        self.isDisabled = isDisabled
     }
 
     /// Clustered rowstore or clustered columnstore: either one decides the table's filegroup.
@@ -1310,17 +1633,35 @@ public struct ScriptIndex: Sendable {
 
 // MARK: - Catalog row models
 
-/// A module's text together with the two SET options it was compiled under.
+/// A module's text together with the two SET options it was compiled under, and for a
+/// trigger its current name, the table it is on and whether it is disabled, where the
+/// query read them.
 struct ScriptModuleDefinition {
     var definition: String
     var usesAnsiNulls: Bool
     var usesQuotedIdentifier: Bool
+    var name: String
+    var parentName: String
+    var isDisabled: Bool
 
     init(row: [String: TDSValue]) {
         definition = row.string("definition")
         usesAnsiNulls = row.bool("uses_ansi_nulls", default: true)
         usesQuotedIdentifier = row.bool("uses_quoted_identifier", default: true)
+        name = row.string("name")
+        parentName = row.string("parent_name")
+        isDisabled = row.bool("is_disabled")
     }
+}
+
+/// Where a table's rows are stored, as its CREATE TABLE has to say it.
+private struct ScriptTableStorage {
+    /// The filegroup, or the partition scheme when `partitionColumn` is set.
+    var dataSpace: String
+    var partitionColumn: String?
+    /// A heap carries its compression in CREATE TABLE's own WITH clause.
+    var isHeap: Bool
+    var dataCompression: String
 }
 
 private struct ScriptColumn {

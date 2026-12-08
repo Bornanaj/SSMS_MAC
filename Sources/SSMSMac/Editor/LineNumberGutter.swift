@@ -91,6 +91,21 @@ final class LineNumberGutterView: NSView {
         var glyphIndex = visibleGlyphs.location
         let end = NSMaxRange(visibleGlyphs)
 
+        func drawNumber(_ number: Int, in fragment: NSRect) {
+            let isError = errorLines.contains(number)
+            let label = "\(number)" as NSString
+            let chosen = isError ? errorAttributes : attributes
+            let size = label.size(withAttributes: chosen)
+            let y = fragment.minY + inset - scrollOffset + (fragment.height - size.height) / 2
+            label.draw(at: NSPoint(x: bounds.width - size.width - 8, y: y),
+                       withAttributes: chosen)
+            if bookmarkLines.contains(number) {
+                let marker = NSRect(x: 3, y: y + size.height / 2 - 3, width: 6, height: 6)
+                NSColor.systemBlue.setFill()
+                NSBezierPath(ovalIn: marker).fill()
+            }
+        }
+
         while glyphIndex < end || (glyphIndex == 0 && text.length == 0) {
             var effectiveRange = NSRange(location: 0, length: 0)
             let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex,
@@ -105,24 +120,21 @@ final class LineNumberGutterView: NSView {
 
             // Wrapped continuations share a line number with the fragment above them.
             if charRange.location == paragraph.location {
-                let isError = errorLines.contains(lineNumber)
-                let label = "\(lineNumber)" as NSString
-                let chosen = isError ? errorAttributes : attributes
-                let size = label.size(withAttributes: chosen)
-                let y = fragment.minY + inset - scrollOffset + (fragment.height - size.height) / 2
-                label.draw(at: NSPoint(x: bounds.width - size.width - 8, y: y),
-                           withAttributes: chosen)
-                if bookmarkLines.contains(lineNumber) {
-                    let marker = NSRect(x: 3, y: y + size.height / 2 - 3, width: 6, height: 6)
-                    NSColor.systemBlue.setFill()
-                    NSBezierPath(ovalIn: marker).fill()
-                }
+                drawNumber(lineNumber, in: fragment)
                 lineNumber += 1
             }
 
             if effectiveRange.length == 0 { break }
             glyphIndex = NSMaxRange(effectiveRange)
             if text.length == 0 { break }
+        }
+
+        // After a trailing line break the caret sits on an empty last line. That line is
+        // the layout manager's extra line fragment, which has no glyphs, so the loop
+        // above never reaches it.
+        let extra = layoutManager.extraLineFragmentRect
+        if text.length > 0, !extra.isEmpty, end == layoutManager.numberOfGlyphs {
+            drawNumber(lineNumber, in: extra)
         }
 
         // An empty document still deserves a "1".

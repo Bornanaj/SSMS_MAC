@@ -30,7 +30,10 @@ public struct ActivitySession: Sendable, Hashable, Identifiable {
     public var sqlText: String
     public var isUserProcess: Bool
 
-    public var isBlocked: Bool { blockingSessionID != 0 }
+    /// Only a positive blocker id is a session. -2 to -5 mean an orphaned distributed
+    /// transaction, a deferred recovery transaction or a latch whose owner is unknown, and
+    /// there is no session to draw at the head of a chain or to kill.
+    public var isBlocked: Bool { blockingSessionID > 0 }
 
     public init(sessionID: Int = 0,
                 loginName: String = "",

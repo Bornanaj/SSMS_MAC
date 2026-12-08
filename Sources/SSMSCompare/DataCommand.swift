@@ -61,7 +61,7 @@ struct DataCommand {
                                            schemaMappings: settings.schemaMappings, tablePairs: settings.tablePairs,
                                            options: options)
         DataCompareMapper.apply(settings.tables, to: &mapped.mappings)
-        try applyTableArguments(&mapped.mappings)
+        try applyTableArguments(&mapped.mappings, unpaired: mapped.unmatchedSource + mapped.unmatchedTarget)
 
         for table in mapped.unmatchedSource where !quiet && args.flag("verbose") {
             log("only in source: \(table.qualifiedName)", quiet: quiet)
@@ -132,22 +132,53 @@ struct DataCommand {
     }
 
     /// --include-table / --exclude-table / --key / --where / --target-where.
-    private func applyTableArguments(_ mappings: inout [DataTableMapping]) throws {
-        let includes = args.all("include-table").flatMap { $0.split(separator: ",").map { String($0).lowercased() } }
-        let excludes = args.all("exclude-table").flatMap { $0.split(separator: ",").map { String($0).lowercased() } }
+    ///
+    /// `--key` goes first so the include and exclude lists have the last word: it changes how
+    /// a table is compared, not whether it is.
+    private func applyTableArguments(_ mappings: inout [DataTableMapping], unpaired: [DataTableInfo]) throws {
+        // Items are trimmed, so "dbo.A, dbo.B" and "OrderId, Line" mean what they say.
+        func list(_ text: String) -> [String] {
+            text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        for spec in args.all("key") {
+            let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
+            let columns = parts.count == 2 ? list(parts[1]) : []
+            guard !columns.isEmpty else { throw CLIError.usage("--key expects schema.table=col1,col2") }
+            let table = parts[0].trimmingCharacters(in: .whitespaces)
+            guard let index = mappings.firstIndex(where: {
+                $0.source.qualifiedName.caseInsensitiveCompare(table) == .orderedSame
+            }) else { throw CLIError.usage("--key: no mapped table \(table)") }
+            let hadKey = mappings[index].hasKey
+            DataCompareMapper.setCustomKey(&mappings[index], columns: columns)
+            guard mappings[index].hasKey else {
+                let missing = columns.filter { name in
+                    !mappings[index].columns.contains { $0.sourceColumn.caseInsensitiveCompare(name) == .orderedSame }
+                }
+                throw CLIError.usage("--key: \(table) has no column \(missing.joined(separator: ", ")) "
+                                     + "on both sides; the key needs every column it names.")
+            }
+            // A table left out for want of a key can be compared now; one the project leaves
+            // out stays out.
+            if !hadKey { mappings[index].isIncluded = true }
+        }
+        // A mistyped name used to match nothing: an include list then compared nothing and
+        // reported the databases identical, and an exclude let the table through.
+        let includeNames = args.all("include-table").flatMap(list)
+        let excludeNames = args.all("exclude-table").flatMap(list)
+        let mapped = Set(mappings.map { $0.source.qualifiedName.lowercased() })
+        if let unknown = includeNames.first(where: { !mapped.contains($0.lowercased()) }) {
+            throw CLIError.usage("--include-table: no mapped table \(unknown)")
+        }
+        let known = mapped.union(unpaired.map { $0.qualifiedName.lowercased() })
+        if let unknown = excludeNames.first(where: { !known.contains($0.lowercased()) }) {
+            throw CLIError.usage("--exclude-table: no table \(unknown) in the source or the target")
+        }
+        let includes = includeNames.map { $0.lowercased() }
+        let excludes = excludeNames.map { $0.lowercased() }
         for index in mappings.indices {
             let name = mappings[index].source.qualifiedName.lowercased()
             if !includes.isEmpty { mappings[index].isIncluded = includes.contains(name) && mappings[index].hasKey }
             if excludes.contains(name) { mappings[index].isIncluded = false }
-        }
-        for spec in args.all("key") {
-            let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else { throw CLIError.usage("--key expects schema.table=col1,col2") }
-            guard let index = mappings.firstIndex(where: {
-                $0.source.qualifiedName.caseInsensitiveCompare(parts[0]) == .orderedSame
-            }) else { throw CLIError.usage("--key: no mapped table \(parts[0])") }
-            DataCompareMapper.setCustomKey(&mappings[index], columns: parts[1].split(separator: ",").map(String.init))
-            mappings[index].isIncluded = mappings[index].hasKey
         }
         for (option, isSource) in [("where", true), ("target-where", false)] {
             for spec in args.all(option) {

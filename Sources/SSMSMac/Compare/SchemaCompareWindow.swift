@@ -93,8 +93,10 @@ struct SchemaCompareWindow: View {
             } label: {
                 Label("Deploy", systemImage: "arrow.right.doc.on.clipboard")
             }
-            .disabled(model.comparison == nil || model.deploymentCount == 0 || model.isBusy || model.resultsAreStale)
+            .disabled(model.comparison == nil || model.deploymentCount == 0 || model.isBusy || model.resultsAreStale
+                      || model.differencesDeployed)
             .help(model.resultsAreStale ? "The project changed since the last comparison: refresh first"
+                  : model.differencesDeployed ? "These differences were deployed: refresh the comparison first"
                   : "Review, script and deploy the selected differences")
             Menu {
                 ForEach(CompareReportFormat.allCases) { format in

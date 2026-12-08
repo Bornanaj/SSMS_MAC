@@ -117,9 +117,12 @@ the whole mechanism.
 
 ```bash
 swift build -c release          # libraries and executables
-./Scripts/build-app.sh release  # -> build/SSMS for Mac.app
-./Scripts/make-dmg.sh release   # -> build/SSMS-for-Mac-1.0.0.dmg
+./Scripts/build-app.sh release  # -> build/SSMS for Mac.app (arm64 + x86_64)
+./Scripts/make-dmg.sh release   # -> build/SSMS-for-Mac-<version>.dmg
 ```
+
+A release bundle is universal, so it compiles everything twice; `UNIVERSAL=0` builds it
+for this Mac only, as `install.sh` does.
 
 ## Features
 

@@ -32,6 +32,7 @@ extension SchemaScriptParser {
             parseTableElement(&element, table: &table, object: &object, checks: &pendingChecks, trusted: true)
         }
         table.checkConstraints.append(contentsOf: pendingChecks)
+        Self.markPrimaryKeyNotNull(&table)
 
         // Table options after the column list.
         while !cursor.isAtEnd {
@@ -84,9 +85,29 @@ extension SchemaScriptParser {
         }
         if table.isMemoryOptimized {
             for index in object.indexes.indices { object.indexes[index].dataSpace = "" }
+        } else {
+            // Inline indexes created without an ON clause live with the table, as CREATE INDEX
+            // ones do.
+            for index in object.indexes.indices where object.indexes[index].dataSpace.isEmpty {
+                object.indexes[index].dataSpace = table.dataSpace
+                if object.indexes[index].kind.isClustered || table.partitionColumn != nil {
+                    object.indexes[index].partitionColumn = object.indexes[index].partitionColumn ?? table.partitionColumn
+                }
+            }
         }
         object.table = table
         add(object)
+    }
+
+    /// PRIMARY KEY makes its columns NOT NULL whether or not the script says so, and the catalog
+    /// reports them that way.
+    static func markPrimaryKeyNotNull(_ table: inout TableDefinition) {
+        for keyColumn in table.primaryKey?.columns ?? [] {
+            for index in table.columns.indices
+                where table.columns[index].name.caseInsensitiveCompare(keyColumn.name) == .orderedSame {
+                table.columns[index].isNullable = false
+            }
+        }
     }
 
     /// One comma-separated element of a CREATE TABLE / ALTER TABLE ADD list.
@@ -137,12 +158,38 @@ extension SchemaScriptParser {
             var kind: IndexKind = .nonclustered
             if cursor.accept("CLUSTERED") { kind = .clustered }
             if cursor.accept("NONCLUSTERED") { kind = .nonclustered }
+            // A memory-optimized table's hash index, which the catalog reader lists as nonclustered.
+            _ = cursor.accept("HASH")
             if cursor.accept("COLUMNSTORE") { kind = kind == .clustered ? .clusteredColumnstore : .nonclusteredColumnstore }
             let columns = cursor.word() == "(" ? cursor.indexColumns() : []
-            var index = IndexDefinition(name: name, kind: kind, isUnique: unique, columns: columns)
+            // No ON clause: the index lives with the table, which CREATE TABLE fills in.
+            var index = IndexDefinition(name: name, kind: kind, isUnique: unique, columns: columns, dataSpace: "")
             if kind == .nonclusteredColumnstore {
                 index.includedColumns = columns.map(\.name)
                 index.columns = []
+            }
+            // The clauses CREATE INDEX takes after the key list are allowed here too.
+            while !cursor.isAtEnd {
+                if cursor.accept("INCLUDE") {
+                    index.includedColumns = cursor.nameList()
+                } else if cursor.accept("WHERE") {
+                    let range = cursor.skipUntil(["WITH", "ON"])
+                    index.filter = range.isEmpty ? nil : cursor.text(from: range.lowerBound, to: range.upperBound - 1)
+                } else if cursor.accept("WITH"), cursor.word() == "(" {
+                    let options = cursor.optionList()
+                    index.options = Self.indexOptions(options, base: index.options)
+                    if kind == .clusteredColumnstore || kind == .nonclusteredColumnstore {
+                        index.options.dataCompression = options["DATA_COMPRESSION"].map(Self.firstWord) ?? "COLUMNSTORE"
+                    }
+                } else if cursor.accept("ON") {
+                    index.dataSpace = cursor.identifier() ?? ""
+                    if cursor.word() == "(" { index.partitionColumn = cursor.nameList().first }
+                } else {
+                    cursor.advance()
+                }
+            }
+            if (kind == .clusteredColumnstore || kind == .nonclusteredColumnstore), index.options.dataCompression == "NONE" {
+                index.options.dataCompression = "COLUMNSTORE"
             }
             object.indexes.append(index)
         default:
@@ -159,7 +206,10 @@ extension SchemaScriptParser {
                                       trusted: Bool) -> ColumnDefinition? {
         guard let name = cursor.identifier() else { return nil }
         if cursor.accept("AS") {
-            let range = cursor.skipUntil(["PERSISTED", "CONSTRAINT", "NOT", "NULL", "PRIMARY", "UNIQUE", "CHECK"])
+            // NOT NULL may only follow PERSISTED, so NOT and NULL here belong to the expression
+            // (`CASE WHEN x IS NULL …`), which need not be parenthesised.
+            let range = cursor.skipUntil(["PERSISTED", "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES",
+                                          "FOREIGN"])
             var column = ColumnDefinition(name: name, dataType: "")
             column.computedExpression = range.isEmpty ? "" : cursor.text(from: range.lowerBound, to: range.upperBound - 1)
             column.isNullable = true
@@ -470,7 +520,8 @@ extension SchemaScriptParser {
 
     static func firstWord(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let word = trimmed.split(whereSeparator: { $0 == " " || $0 == "(" || $0 == "\n" }).first.map(String.init) ?? trimmed
+        // isWhitespace, as "\r\n" (a script saved on Windows) is one Character, not "\n".
+        let word = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "(" }).first.map(String.init) ?? trimmed
         return ModuleText.unquote(word).uppercased()
     }
 
@@ -742,7 +793,7 @@ extension SchemaScriptParser {
                 if sub.accept(["TYPE", "COLUMN"]) {
                     column.typeColumn = sub.identifier()
                 } else if sub.accept("LANGUAGE") {
-                    column.language = Int(sub.current?.text.sqlStringValue ?? "")
+                    column.language = Self.fullTextLanguage(sub.current?.text ?? "")
                     sub.advance()
                 } else {
                     sub.advance()
@@ -758,6 +809,8 @@ extension SchemaScriptParser {
                 if cursor.word() == "(" {
                     for range in cursor.parenthesizedList() {
                         var sub = cursor.sub(range)
+                        // `ON (catalog, FILEGROUP fg)`, in either order: the filegroup is not the catalog.
+                        if sub.word() == "FILEGROUP" { continue }
                         if let name = sub.identifier() { definition.catalog = name }
                     }
                 } else {
@@ -777,4 +830,28 @@ extension SchemaScriptParser {
             object.table?.fullTextIndex = index
         }
     }
+
+    /// LANGUAGE takes the LCID as a number or a 0x… value, or the language's name in quotes, which
+    /// is how SSMS scripts it (`LANGUAGE 'English'`); the catalog stores the LCID.
+    static func fullTextLanguage(_ text: String) -> Int? {
+        let value = text.sqlStringValue.trimmingCharacters(in: .whitespaces)
+        if let lcid = Int(value) { return lcid }
+        if value.lowercased().hasPrefix("0x") { return Int(value.dropFirst(2), radix: 16) }
+        return fullTextLanguages[value.lowercased()]
+    }
+
+    /// The names of sys.fulltext_languages, lowercased, with their LCIDs.
+    static let fullTextLanguages: [String: Int] = [
+        "neutral": 0, "arabic": 1025, "bulgarian": 1026, "catalan": 1027, "traditional chinese": 1028,
+        "czech": 1029, "danish": 1030, "german": 1031, "greek": 1032, "english": 1033, "finnish": 1035,
+        "french": 1036, "hebrew": 1037, "hungarian": 1038, "icelandic": 1039, "italian": 1040, "japanese": 1041,
+        "korean": 1042, "dutch": 1043, "norwegian (bokmål)": 1044, "polish": 1045, "brazilian": 1046,
+        "romanian": 1048, "russian": 1049, "croatian": 1050, "slovak": 1051, "swedish": 1053, "thai": 1054,
+        "turkish": 1055, "urdu": 1056, "indonesian": 1057, "ukrainian": 1058, "slovenian": 1060, "latvian": 1062,
+        "lithuanian": 1063, "vietnamese": 1066, "hindi": 1081, "malay - malaysia": 1086, "bengali (india)": 1093,
+        "punjabi": 1094, "gujarati": 1095, "tamil": 1097, "telugu": 1098, "kannada": 1099, "malayalam": 1100,
+        "marathi": 1102, "simplified chinese": 2052, "british english": 2057, "portuguese": 2070,
+        "serbian (latin)": 2074, "chinese (hong kong sar, prc)": 3076, "spanish": 3082, "serbian (cyrillic)": 3098,
+        "chinese (singapore)": 4100, "chinese (macau sar)": 5124
+    ]
 }

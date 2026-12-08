@@ -228,14 +228,16 @@ final class AppState: ObservableObject {
         tab.onExecutionRecorded = { [weak self] entry in
             self?.history.record(entry)
         }
+        // Text handed in (a template, a scripted object) is unsaved work; a tab opened
+        // from a file is marked clean by its caller. This is set before connecting: the
+        // tab can be edited while it connects, and what is typed or pasted then is
+        // unsaved work too, which resetting the flag afterwards lost without asking.
+        tab.isDirty = !text.isEmpty
         tabs.append(tab)
         selectedTabID = tab.id
         if let server {
             await tab.attach(session: server.session, database: database)
         }
-        // Text handed in (a template, a scripted object) is unsaved work; a tab opened
-        // from a file is marked clean by its caller.
-        tab.isDirty = !text.isEmpty
         return tab
     }
 
@@ -252,7 +254,8 @@ final class AppState: ObservableObject {
         Task {
             let tab = await newQueryTab(server: server, database: database, text: sql)
             tab.title = title
-            tab.isDirty = false
+            // Clean only if nothing was typed into it while it connected.
+            if tab.text == sql { tab.isDirty = false }
         }
     }
 
@@ -373,7 +376,8 @@ final class AppState: ObservableObject {
             let tab = await newQueryTab(server: server, database: database, text: text)
             tab.fileURL = url
             tab.title = url.lastPathComponent
-            tab.isDirty = false
+            // Clean only if nothing was typed into it while it connected.
+            if tab.text == text { tab.isDirty = false }
         }
     }
 

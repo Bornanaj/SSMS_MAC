@@ -204,17 +204,32 @@ public struct DataSyncScripter: Sendable {
             }
         }
         if options.deployUpdates {
+            // SQL Server refuses any UPDATE of an identity column (Msg 8102), and one such
+            // assignment would roll back the whole synchronization, so the identity value is
+            // left as the target has it and the row's other differences are still written.
+            var identityRows = 0
             for row in selected where row.status == .different {
                 guard let source = row.source else { continue }
                 var assignments: [String] = []
                 for index in row.differingColumns where index < compared.count && index < source.count {
                     let column = compared[index]
                     if column.target.isReadOnly { continue }
+                    if column.target.isIdentity {
+                        identityRows += 1
+                        continue
+                    }
                     assignments.append("\(SQLIdentifier.quote(column.targetColumn)) = \(SQLLiteral.render(source[index]))")
                 }
                 guard !assignments.isEmpty else { continue }
                 work.updates.append("UPDATE \(work.quotedName) SET " + assignments.joined(separator: ", ")
                                     + " WHERE \(whereClause(row.key))")
+            }
+            if identityRows > 0, let identity = compared.first(where: { $0.target.isIdentity }) {
+                warnings.append(DeploymentWarning(
+                    severity: .medium, object: mapping.target.qualifiedName,
+                    message: "\(identityRows) row(s) differ in the identity column "
+                    + "\(SQLIdentifier.quote(identity.targetColumn)), which an UPDATE cannot change: those rows keep "
+                    + "the target's values there, and their other differences are updated."))
             }
         }
         if options.deployInserts {

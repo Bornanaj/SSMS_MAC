@@ -187,9 +187,16 @@ public struct TDSTypeInfo: Sendable, Hashable {
                     throw TDSNeedMoreData()
                 }
                 if schemaPresent == 1 {
-                    info.xmlDatabase = buffer.readBVarchar()
-                    info.xmlSchema = buffer.readBVarchar()
-                    info.xmlCollection = buffer.readUSVarchar()
+                    // The names can straddle a packet boundary like any other field;
+                    // carrying on without them would read the column name out of them.
+                    guard let database = buffer.readBVarchar(),
+                          let schema = buffer.readBVarchar(),
+                          let collection = buffer.readUSVarchar() else {
+                        throw TDSNeedMoreData()
+                    }
+                    info.xmlDatabase = database
+                    info.xmlSchema = schema
+                    info.xmlCollection = collection
                 }
                 info.isMax = true
                 info.length = -1
@@ -199,10 +206,16 @@ public struct TDSTypeInfo: Sendable, Hashable {
                 }
                 info.length = maxLen == 0xFFFF ? -1 : Int(maxLen)
                 info.isMax = true
-                info.udtDatabase = buffer.readBVarchar()
-                info.udtSchema = buffer.readBVarchar()
-                info.udtTypeName = buffer.readBVarchar()
-                info.udtAssemblyQualifiedName = buffer.readUSVarchar()
+                guard let database = buffer.readBVarchar(),
+                      let schema = buffer.readBVarchar(),
+                      let typeName = buffer.readBVarchar(),
+                      let assemblyName = buffer.readUSVarchar() else {
+                    throw TDSNeedMoreData()
+                }
+                info.udtDatabase = database
+                info.udtSchema = schema
+                info.udtTypeName = typeName
+                info.udtAssemblyQualifiedName = assemblyName
             }
 
         case .variantLen:

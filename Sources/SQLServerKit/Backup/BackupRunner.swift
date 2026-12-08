@@ -142,8 +142,12 @@ public struct BackupRunner: Sendable {
     /// The databases a selection stands for, each with the reason it cannot be backed up, if any.
     public static func resolve(_ selection: DatabaseSelection, type: BackupType,
                         statuses: [DatabaseBackupStatus]) -> [(name: String, skipReason: String?)] {
-        let excluded = Set(selection.excluded.map { $0.lowercased() })
+        // On a case-sensitive server Sales and sales are two databases, so a name matches its own
+        // database first, and ignores case only when no database has exactly that name.
+        let exact = Dictionary(statuses.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         let byName = Dictionary(statuses.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        func database(named name: String) -> DatabaseBackupStatus? { exact[name] ?? byName[name.lowercased()] }
+        let excluded = Set(selection.excluded.map { database(named: $0)?.name ?? $0 })
         var names: [String]
         switch selection.scope {
         case .selected: names = selection.names
@@ -151,9 +155,9 @@ public struct BackupRunner: Sendable {
         case .user: names = statuses.filter { !$0.isSystem }.map(\.name)
         case .system: names = statuses.filter { $0.isSystem }.map(\.name)
         }
-        names = names.filter { !excluded.contains($0.lowercased()) && $0.lowercased() != "tempdb" }
+        names = names.filter { !excluded.contains(database(named: $0)?.name ?? $0) && $0.lowercased() != "tempdb" }
         return names.compactMap { name in
-            guard let status = byName[name.lowercased()] else { return (name, "The database does not exist.") }
+            guard let status = database(named: name) else { return (name, "The database does not exist.") }
             // Scopes silently leave out what cannot be backed up; explicit picks say why not.
             if selection.scope != .selected, status.isSnapshot || status.stateDescription.uppercased() != "ONLINE" {
                 return nil
@@ -540,6 +544,19 @@ public struct RestoreRunner: Sendable {
             }
             throw error
         }
+    }
+
+    /// Brings a database back online after its tail was backed up but the restore never started.
+    /// Nothing was restored over it, so RESTORE WITH RECOVERY loses nothing; the connections the
+    /// tail backup closed are let back in.
+    public static func recoverAfterTail(session: SQLServerSession, database: String,
+                                        killedConnections: Bool) async throws {
+        let target = SQLIdentifier.quote(database)
+        var sql = "RESTORE DATABASE \(target) WITH RECOVERY;"
+        if killedConnections { sql += "\nALTER DATABASE \(target) SET MULTI_USER;" }
+        let connection = try await session.openConnection(database: "master")
+        defer { Task { try? await connection.close() } }
+        _ = try await StreamingStatement.run(sql, on: connection)
     }
 
     func fixOrphans(_ outcome: inout RestoreOutcome, on connection: TDSConnection) async {

@@ -61,7 +61,9 @@ cd "$ROOT"
 # --- build -------------------------------------------------------------------
 
 info "building (this takes a few minutes the first time)"
-./Scripts/build-app.sh release
+# This Mac's architecture only: a universal build compiles everything twice, and only
+# the published downloads need to run on both kinds of Mac.
+UNIVERSAL="${UNIVERSAL:-0}" ./Scripts/build-app.sh release
 
 if [ ! -d "build/$APP_NAME" ]; then
     red "the build did not produce $APP_NAME"

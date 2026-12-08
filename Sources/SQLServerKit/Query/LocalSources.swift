@@ -270,30 +270,44 @@ enum LocalSources {
         }
         // name = expression
         if item.count >= 3, tokens[item[1]].kind == .op, tokens[item[1]].text == "=",
-           isName(tokens[item[0]]) {
+           canNameColumn(tokens[item[0]]) {
             return .named(IntelliSenseCatalog.unquote(tokens[item[0]].text))
         }
         if item.count == 1 {
-            return isName(lastToken) ? .named(IntelliSenseCatalog.unquote(lastToken.text)) : nil
+            return canNameColumn(lastToken) ? .named(IntelliSenseCatalog.unquote(lastToken.text)) : nil
         }
         let previous = tokens[item[item.count - 2]]
         // expression AS name: after AS any word is the name, even a keyword.
         if previous.text.caseInsensitiveCompare("AS") == .orderedSame {
             return isWord(lastToken) ? .named(IntelliSenseCatalog.unquote(lastToken.text)) : nil
         }
-        guard isName(lastToken) else { return nil }
-        // t.name
+        // t.name: after a dot any word is a name, even one that lexes as a type,
+        // a function or a keyword (x.Date, x.Year, x.Owner).
         if previous.kind == .punctuation && previous.text == "." {
-            return .named(IntelliSenseCatalog.unquote(lastToken.text))
+            return isWord(lastToken) ? .named(IntelliSenseCatalog.unquote(lastToken.text)) : nil
         }
+        guard canNameColumn(lastToken) else { return nil }
         // expression name: an alias without AS follows an operand, never an operator.
         if previous.kind == .op { return nil }
         if previous.kind == .punctuation && previous.text != ")" { return nil }
         if previous.kind == .keyword {
+            // An unreserved word there is a column called Owner or First, not a keyword.
             let word = previous.text.uppercased()
-            guard word == "END" || word == "NULL" else { return nil }
+            guard word == "END" || word == "NULL" || TSQLKeywords.contextual.contains(word)
+            else { return nil }
         }
         return .named(IntelliSenseCatalog.unquote(lastToken.text))
+    }
+
+    /// A word that can stand for a column on its own. The lexer classifies by word
+    /// list, so a column called Date lexes as a type, Year as a function and Owner as
+    /// a keyword; only the words T-SQL reserves cannot be a bare column name.
+    private static func canNameColumn(_ token: TSQLToken) -> Bool {
+        switch token.kind {
+        case .identifier, .quotedIdentifier, .dataType, .builtInFunction: return true
+        case .keyword: return TSQLKeywords.contextual.contains(token.text.uppercased())
+        default: return false
+        }
     }
 
     /// Column names from a CREATE TABLE or DECLARE … TABLE list: the first word of each

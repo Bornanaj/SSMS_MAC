@@ -23,6 +23,9 @@ final class SchemaCompareModel: ObservableObject {
     @Published var mappings = SchemaMappings()
 
     @Published private(set) var comparison: SchemaComparison?
+    /// The differences on screen were deployed to the target database, which no longer
+    /// matches them; their script would run the same changes again. A new comparison clears it.
+    @Published private(set) var differencesDeployed = false
     @Published var differences: [SchemaDifference] = []
     @Published var selectedID: String?
     @Published var search = ""
@@ -127,6 +130,7 @@ final class SchemaCompareModel: ObservableObject {
             let previouslyDeselected = Set(differences.filter { !$0.isSelected }.map(\.id)).union(pendingDeselected)
             pendingDeselected = []
             comparison = result
+            differencesDeployed = false
             differences = result.differences.map { difference in
                 var copy = difference
                 if previouslyDeselected.contains(difference.id) { copy.isSelected = false }
@@ -165,8 +169,8 @@ final class SchemaCompareModel: ObservableObject {
             let session = try await pool.session(for: endpoint, app: app)
             let reader = LiveSchemaReader(session: session)
             let database = endpoint.database
-            return try await reader.read(database: database) { fraction, text in
-                Task { @MainActor [weak self] in
+            return try await reader.read(database: database) { [weak self] fraction, text in
+                Task { @MainActor in
                     self?.progress = offset + share * fraction
                     self?.progressText = "\(side.capitalized): \(text)"
                 }
@@ -308,7 +312,13 @@ final class SchemaCompareModel: ObservableObject {
             throw SQLServerError.unsupportedOperation("Only a live database can be deployed to with a script.")
         }
         let session = try await pool.session(for: endpoint, app: app)
-        return try await ScriptRunner(session: session, database: endpoint.database).run(plan.script, progress: progress)
+        let outcome = try await ScriptRunner(session: session, database: endpoint.database).run(plan.script,
+                                                                                                 progress: progress)
+        if outcome.succeeded {
+            differencesDeployed = true
+            report("Deployed. Refresh the comparison before deploying again.")
+        }
+        return outcome
     }
 
     func deployToScriptsFolder() throws -> [String] {

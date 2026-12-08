@@ -48,6 +48,18 @@ struct Runner {
             ? CommandLine.arguments.dropFirst(2).joined(separator: " ")
             : ""
 
+        // Anything unrecognised, --help included, used to fall through to the full suite,
+        // which rewrites the demo database's tables. Say what exists before connecting.
+        let commands = ["all", "query", "tree", "script", "activity", "export", "intellisense",
+                        "edit", "admin", "format", "concurrency"]
+        guard commands.contains(command) else {
+            let stream = command == "--help" || command == "-h" ? stdout : stderr
+            fputs("usage: tdscli [\(commands.joined(separator: "|"))] [argument]\n"
+                  + "Live smoke tests against SQL_HOST:SQL_PORT (default 127.0.0.1:11433).\n",
+                  stream)
+            exit(command == "--help" || command == "-h" ? 0 : 2)
+        }
+
         do {
             let session = try await SQLServerSession.connect(profile: makeProfile(), password: password)
             let info = await session.serverInfo

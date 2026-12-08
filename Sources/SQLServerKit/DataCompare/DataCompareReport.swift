@@ -20,51 +20,19 @@ public struct DataCompareReport: Sendable {
         case .xml: return Data(xml().utf8)
         case .json: return try json()
         case .excel:
-            // One sheet: the summary, then every kept difference in long form.
+            // One sheet: the summary, then every kept difference in long form. The rows are
+            // built directly: splitting the CSV text again would cut a value holding a line break.
             var writer = XlsxWriter(sheetName: "Data comparison")
             var rows = summaryRows()
             rows.append([])
-            rows.append(["Table", "Status", "Key", "Column", "Source value", "Target value"])
-            let lines = csv().components(separatedBy: "\r\n").dropFirst().filter { !$0.isEmpty }
-            for line in lines { rows.append(DataCompareReport.splitCSV(line)) }
+            rows.append(longFormColumns)
+            rows.append(contentsOf: longFormRows())
             writer.write(columns: summaryColumns, rows: rows)
             return try writer.data()
         }
     }
 
-    static func splitCSV(_ line: String) -> [String] {
-        var fields: [String] = []
-        var current = ""
-        var quoted = false
-        var iterator = Array(line)
-        var index = 0
-        while index < iterator.count {
-            let character = iterator[index]
-            if quoted {
-                if character == "\"" {
-                    if index + 1 < iterator.count, iterator[index + 1] == "\"" {
-                        current.append("\"")
-                        index += 1
-                    } else {
-                        quoted = false
-                    }
-                } else {
-                    current.append(character)
-                }
-            } else if character == "\"" {
-                quoted = true
-            } else if character == "," {
-                fields.append(current)
-                current = ""
-            } else {
-                current.append(character)
-            }
-            index += 1
-        }
-        fields.append(current)
-        iterator.removeAll()
-        return fields
-    }
+    private let longFormColumns = ["Table", "Status", "Key", "Column", "Source value", "Target value"]
 
     private let summaryColumns = ["Table", "Comparison key", "Source rows", "Target rows", "Different",
                                   "Only in source", "Only in target", "Identical", "Status"]
@@ -79,7 +47,17 @@ public struct DataCompareReport: Sendable {
 
     /// Every kept difference in long form: one line per changed value.
     public func csv() -> String {
-        var out = "Table,Status,Key,Column,Source value,Target value\r\n"
+        var out = longFormColumns.joined(separator: ",") + "\r\n"
+        for line in longFormRows() {
+            out += line.map(ReportHTML.csvField).joined(separator: ",") + "\r\n"
+        }
+        return out
+    }
+
+    /// The long-form lines the CSV and Excel exports share: one per changed value, one per row
+    /// that exists on one side only.
+    private func longFormRows() -> [[String]] {
+        var lines: [[String]] = []
         for table in comparison.tables {
             let keyNames = table.mapping.keyColumns.map(\.sourceColumn)
             let columnNames = table.mapping.comparedColumns.map(\.sourceColumn)
@@ -96,12 +74,11 @@ public struct DataCompareReport: Sendable {
                     fields = [["", row.status == .onlyInSource ? "(row)" : "", row.status == .onlyInTarget ? "(row)" : ""]]
                 }
                 for field in fields {
-                    let line = [table.mapping.displayName, row.status.title, key] + field
-                    out += line.map(ReportHTML.csvField).joined(separator: ",") + "\r\n"
+                    lines.append([table.mapping.displayName, row.status.title, key] + field)
                 }
             }
         }
-        return out
+        return lines
     }
 
     public func xml() -> String {

@@ -125,8 +125,28 @@ final class ReplicaConnectionBroker: ObservableObject {
 
     var allConnected: Bool { targets.allSatisfy { $0.state.isUsable } }
 
+    /// Connects under way, by instance. Asking again for an instance that is still
+    /// connecting (Connect All, the row's Connect, Run Next Step) joins that attempt: a
+    /// second one replaced the first session, which was then never closed.
+    private var connectsInFlight: [String: Task<Bool, Never>] = [:]
+    /// Set once the sheet closes. A connect that finishes afterwards closes its session
+    /// instead of keeping it in a broker that nothing will close again.
+    private var isClosed = false
+
     @discardableResult
     func connect(instance: String) async -> Bool {
+        guard !isClosed else { return false }
+        let id = key(instance)
+        if let pending = connectsInFlight[id] { return await pending.value }
+        let attempt = Task { () -> Bool in
+            defer { self.connectsInFlight[id] = nil }
+            return await self.dial(instance: instance)
+        }
+        connectsInFlight[id] = attempt
+        return await attempt.value
+    }
+
+    private func dial(instance: String) async -> Bool {
         guard let index = targets.firstIndex(where: { $0.id == key(instance) }) else { return false }
         if targets[index].state.isUsable { return true }
 
@@ -158,6 +178,11 @@ final class ReplicaConnectionBroker: ObservableObject {
                     "That address answers as \(info.serverName), not \(targets[index].instance).")
                 return false
             }
+            guard !isClosed else {
+                await session.close()
+                targets[index].state = .notConnected
+                return false
+            }
             sessions[key(instance)] = session
             targets[index].state = .connected
             targets[index].ownsSession = true
@@ -176,6 +201,7 @@ final class ReplicaConnectionBroker: ObservableObject {
 
     /// Closes only what this broker opened: a session borrowed from the app stays.
     func closeOwnedSessions() async {
+        isClosed = true
         for target in targets where target.ownsSession {
             if let session = sessions.removeValue(forKey: target.id) {
                 await session.close()

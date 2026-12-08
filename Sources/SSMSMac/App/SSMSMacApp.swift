@@ -122,23 +122,23 @@ struct AppCommands: Commands {
 
         CommandGroup(replacing: .saveItem) {
             Button("Save Script") {
-                if let tab = app.selectedTab { app.saveScript(tab, as: false) }
+                if let tab = frontTab { app.saveScript(tab, as: false) }
             }
             .keyboardShortcut("s", modifiers: .command)
             .disabled(app.selectedTab == nil)
             Button("Save Script As…") {
-                if let tab = app.selectedTab { app.saveScript(tab, as: true) }
+                if let tab = frontTab { app.saveScript(tab, as: true) }
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
             .disabled(app.selectedTab == nil)
         }
 
         CommandMenu("Query") {
-            Button("Execute") { app.selectedTab?.execute() }
+            Button("Execute") { frontTab?.execute() }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(app.selectedTab?.isConnected != true)
 
-            Button("Cancel Executing Query") { app.selectedTab?.cancel() }
+            Button("Cancel Executing Query") { frontTab?.cancel() }
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(app.selectedTab?.isExecuting != true)
 
@@ -153,7 +153,7 @@ struct AppCommands: Commands {
             Toggle("Include Live Query Statistics", isOn: bindingLiveStatistics)
 
             Button("Compare Execution Plans…") {
-                guard let tab = app.selectedTab, let xml = tab.executionPlanXML else { return }
+                guard let tab = frontTab, let xml = tab.executionPlanXML else { return }
                 app.activeSheet = .comparePlans(tab.displayTitle, xml)
             }
             .disabled(app.selectedTab?.executionPlanXML == nil)
@@ -167,18 +167,20 @@ struct AppCommands: Commands {
             .pickerStyle(.inline)
 
             Button("Results to File…") {
-                if let tab = app.selectedTab { app.activeSheet = .exportResults(tab.id) }
+                if let tab = frontTab { app.activeSheet = .exportResults(tab.id) }
             }
             .keyboardShortcut("f", modifiers: [.control, .shift])
             .disabled(app.selectedTab?.resultSets.isEmpty != false)
 
-            Button("Query Options…") { app.activeSheet = .queryOptions }
-                .disabled(app.selectedTab == nil)
+            Button("Query Options…") {
+                if frontTab != nil { app.activeSheet = .queryOptions }
+            }
+            .disabled(app.selectedTab == nil)
 
             Divider()
 
             Button("Format Script") {
-                guard let tab = app.selectedTab else { return }
+                guard let tab = frontTab else { return }
                 tab.text = SQLFormatter(style: SQLFormatter.Style()).format(tab.text)
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -202,7 +204,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("d", modifiers: [.command, .option])
 
             Button("Refresh IntelliSense Cache") {
-                app.selectedTab?.refreshIntelliSenseCatalog(force: true)
+                frontTab?.refreshIntelliSenseCatalog(force: true)
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
         }
@@ -212,7 +214,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("t", modifiers: [.command, .option])
 
             Button("Specify Template Values…") {
-                guard let tab = app.selectedTab else { return }
+                guard let tab = frontTab else { return }
                 app.pendingTemplateScript = tab.text
             }
             // SSMS's Ctrl+Shift+M; Cmd+Shift+M is the actual execution plan toggle.
@@ -333,9 +335,11 @@ struct AppCommands: Commands {
         }
 
         CommandMenu("Edit Extras") {
-            Button("Go To Line…") { app.showGoToLine = true }
-                .keyboardShortcut("l", modifiers: .command)
-                .disabled(app.selectedTab == nil)
+            Button("Go To Line…") {
+                if frontTab != nil { app.showGoToLine = true }
+            }
+            .keyboardShortcut("l", modifiers: .command)
+            .disabled(app.selectedTab == nil)
 
             Divider()
 
@@ -369,7 +373,7 @@ struct AppCommands: Commands {
 
         CommandGroup(after: .sidebar) {
             Button("Toggle Results Pane") {
-                app.selectedTab?.showResultsPane.toggle()
+                frontTab?.showResultsPane.toggle()
             }
             .keyboardShortcut("y", modifiers: .command)
         }
@@ -384,19 +388,41 @@ struct AppCommands: Commands {
         app.servers.first { $0.id == app.selectedTab?.sessionID } ?? app.servers.first
     }
 
+    /// The tab a command acts on: the selected one, and only while its window is in
+    /// front. `app.selectedTab` is the main window's tab whichever window is key, so
+    /// with SQL Backup or Query History in front Command-R ran the hidden script,
+    /// Command-S saved it and Command-Shift-F reformatted it. Read when the command
+    /// runs: a `Commands` body is not re-evaluated when another window comes forward.
+    private var frontTab: QueryTab? {
+        AppCommands.tab(app.selectedTab, ifShownIn: NSApp.keyWindow)
+    }
+
+    /// `tab` when `keyWindow` is the window holding its editor, or a sheet or child
+    /// window of it (Go To Line, say); nil otherwise.
+    @MainActor
+    static func tab(_ tab: QueryTab?, ifShownIn keyWindow: NSWindow?) -> QueryTab? {
+        guard let tab, let window = tab.editorTextView?.window else { return nil }
+        var candidate = keyWindow
+        while let current = candidate {
+            if current === window { return tab }
+            candidate = current.sheetParent ?? current.parent
+        }
+        return nil
+    }
+
     private var bindingActualPlan: Binding<Bool> {
         Binding(get: { app.selectedTab?.includeActualPlan ?? false },
-                set: { app.selectedTab?.includeActualPlan = $0 })
+                set: { frontTab?.includeActualPlan = $0 })
     }
 
     private var bindingEstimatedPlan: Binding<Bool> {
         Binding(get: { app.selectedTab?.includeEstimatedPlan ?? false },
-                set: { app.selectedTab?.includeEstimatedPlan = $0 })
+                set: { frontTab?.includeEstimatedPlan = $0 })
     }
 
     private var bindingLiveStatistics: Binding<Bool> {
         Binding(get: { app.selectedTab?.includeLiveStatistics ?? false },
-                set: { app.selectedTab?.includeLiveStatistics = $0 })
+                set: { frontTab?.includeLiveStatistics = $0 })
     }
 
     /// Opens a saved .scmp or .dcmp project in the matching compare window.

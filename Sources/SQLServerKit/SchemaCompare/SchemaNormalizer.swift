@@ -54,6 +54,17 @@ public struct SchemaNormalizer: Sendable {
         }
         if var table = object.table {
             prepare(&table)
+            // A clustered index is the table itself, and the catalog reports one compression for
+            // both, while a script names it on one of them: SSMS on the clustered key, and a key
+            // created without one takes the table's. Read from the input, as ignored indexes still
+            // decide how the table is stored.
+            if !options.ignoreDataCompression, let clustered = Self.clusteredCompression(input) {
+                if !clustered.isEmpty, clustered.uppercased() != "NONE" {
+                    table.dataCompression = clustered
+                } else if table.dataCompression.uppercased() != "NONE" {
+                    Self.setClusteredCompression(table.dataCompression, table: &table, indexes: &object.indexes)
+                }
+            }
             object.table = table
         }
         if options.ignoreCollations, object.type == .tableType {
@@ -110,6 +121,24 @@ public struct SchemaNormalizer: Sendable {
 
     private func isColumnstore(_ kind: IndexKind) -> Bool {
         kind == .clusteredColumnstore || kind == .nonclusteredColumnstore
+    }
+
+    /// Compression of the clustered rowstore key or index of a table, if it has one.
+    static func clusteredCompression(_ object: SchemaObject) -> String? {
+        guard let table = object.table else { return nil }
+        if let key = table.primaryKey, key.isClustered { return key.options.dataCompression }
+        if let key = table.uniqueConstraints.first(where: { $0.isClustered }) { return key.options.dataCompression }
+        return object.indexes.first { $0.kind == .clustered }?.options.dataCompression
+    }
+
+    static func setClusteredCompression(_ value: String, table: inout TableDefinition, indexes: inout [IndexDefinition]) {
+        if table.primaryKey?.isClustered == true {
+            table.primaryKey?.options.dataCompression = value
+        } else if let position = table.uniqueConstraints.firstIndex(where: { $0.isClustered }) {
+            table.uniqueConstraints[position].options.dataCompression = value
+        } else if let position = indexes.firstIndex(where: { $0.kind == .clustered }) {
+            indexes[position].options.dataCompression = value
+        }
     }
 
     /// Catalog-built text without its `COLLATE name` clauses (table type bodies).

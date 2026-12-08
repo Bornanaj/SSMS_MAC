@@ -65,25 +65,39 @@ public enum ShowplanParser {
         guard let root = document.rootElement() else { return [] }
 
         var statements: [PlanStatement] = []
-        for element in descendants(of: root, named: ["StmtSimple", "StmtCond", "StmtCursor", "StmtUseDb"],
-                                   crossingRelOps: true) {
-            var statement = PlanStatement()
-            statement.statementText = element.attribute(forName: "StatementText")?.stringValue?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            statement.subtreeCost = double(element, "StatementSubTreeCost")
-            statement.estimatedRows = double(element, "StatementEstRows")
+        // Statements nest: the branches of an IF and the body of an EXECuted procedure
+        // or a function are statements inside a statement, each with a plan of its own,
+        // and they are listed after the statement that holds them.
+        func collect(from container: XMLElement) {
+            for element in descendants(of: container, named: ["StmtSimple", "StmtCond", "StmtCursor", "StmtUseDb"],
+                                       crossingRelOps: true) {
+                var statement = PlanStatement()
+                statement.statementText = element.attribute(forName: "StatementText")?.stringValue?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                statement.subtreeCost = double(element, "StatementSubTreeCost")
+                statement.estimatedRows = double(element, "StatementEstRows")
 
-            if let queryPlan = firstChild(of: element, named: "QueryPlan") {
-                if let relOp = firstChild(of: queryPlan, named: "RelOp") {
-                    statement.root = parseRelOp(relOp)
+                // An IF keeps the plan of its condition under Condition, and a cursor its
+                // plans under CursorPlan/Operation.
+                let queryPlan = firstChild(of: element, named: "QueryPlan")
+                    ?? firstChild(of: element, named: "Condition").flatMap { firstChild(of: $0, named: "QueryPlan") }
+                    ?? firstChild(of: element, named: "CursorPlan")
+                        .flatMap { firstChild(of: $0, named: "Operation") }
+                        .flatMap { firstChild(of: $0, named: "QueryPlan") }
+                if let queryPlan {
+                    if let relOp = firstChild(of: queryPlan, named: "RelOp") {
+                        statement.root = parseRelOp(relOp)
+                    }
+                    if let missing = descendants(of: queryPlan, named: ["MissingIndexGroup"], crossingRelOps: true).first {
+                        statement.missingIndexImpact = double(missing, "Impact")
+                        statement.missingIndexDefinition = missingIndexScript(missing)
+                    }
                 }
-                if let missing = descendants(of: queryPlan, named: ["MissingIndexGroup"], crossingRelOps: true).first {
-                    statement.missingIndexImpact = double(missing, "Impact")
-                    statement.missingIndexDefinition = missingIndexScript(missing)
-                }
+                statements.append(statement)
+                collect(from: element)
             }
-            statements.append(statement)
         }
+        collect(from: root)
         return statements
     }
 

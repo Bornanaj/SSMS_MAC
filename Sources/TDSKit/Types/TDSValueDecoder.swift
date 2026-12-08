@@ -110,7 +110,10 @@ public enum TDSValueDecoder {
         }
 
         var info = TDSTypeInfo(dataType: baseType)
-        var props = buffer.readSlice(length: Int(propBytes)) ?? ByteBuffer()
+        // Short of the property bytes, the value would be read out of them.
+        guard var props = buffer.readSlice(length: Int(propBytes)) else {
+            throw TDSNeedMoreData()
+        }
 
         if baseType.hasPrecisionScale {
             info.precision = props.readInteger() ?? 18

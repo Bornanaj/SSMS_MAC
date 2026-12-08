@@ -27,7 +27,8 @@ struct CompareLaunch: Codable, Hashable {
 /// when the window goes away.
 @MainActor
 final class CompareSessionPool {
-    private var owned: [UUID: SQLServerSession] = [:]
+    /// Sessions this window opened, by the connection they were opened for.
+    private var owned: [[String]: SQLServerSession] = [:]
 
     /// Passwords typed into a compare window for a connection that had none saved.
     /// They live as long as the window and are never written to disk here.
@@ -41,11 +42,14 @@ final class CompareSessionPool {
         guard let profile = endpoint.connection else {
             throw SQLServerError.invalidProfile("Choose a server.")
         }
-        if let server = app.server(id: profile.id) { return server.session }
-        if let server = app.servers.first(where: { matches($0, profile: profile) }) {
+        let key = Self.connectionKey(profile)
+        if let server = app.server(id: profile.id), Self.connectionKey(server.profile) == key {
             return server.session
         }
-        if let existing = owned[profile.id], !(await existing.isClosed) { return existing }
+        if let server = app.servers.first(where: { Self.connectionKey($0.profile) == key }) {
+            return server.session
+        }
+        if let existing = owned[key], !(await existing.isClosed) { return existing }
 
         // A connection that is not open yet is opened here rather than refused: the
         // saved password is used when there is one, and the window asks for it when
@@ -56,21 +60,20 @@ final class CompareSessionPool {
             throw CompareConnectionError.passwordRequired(profile)
         }
         let session = try await SQLServerSession.connect(profile: profile, password: password)
-        owned[profile.id] = session
+        owned[key] = session
         return session
     }
 
-    /// A server is the same one whether it was reached by address or is listed under
-    /// the name it reports.
-    private func matches(_ server: ConnectedServer, profile: ConnectionProfile) -> Bool {
-        if server.profile.server.caseInsensitiveCompare(profile.server) == .orderedSame
-            && server.profile.username.caseInsensitiveCompare(profile.username) == .orderedSame {
-            return true
-        }
-        let reported = server.serverInfo.serverName
-        guard !reported.isEmpty else { return false }
-        return reported.caseInsensitiveCompare(profile.displayName) == .orderedSame
-            || reported.caseInsensitiveCompare(profile.discoveredServerName ?? "") == .orderedSame
+    /// What makes two profiles the same connection, and so able to share a session: the
+    /// address, port and instance, the authentication and login (with its domain), the
+    /// database it logs in to, and the application intent, which can route a listener to
+    /// another replica. The name a server reports is not part of it: a cloned VM, or a
+    /// second container started with the same --hostname, reports the same @@SERVERNAME,
+    /// and a comparison, deploy or restore then ran on the wrong instance, or as the main
+    /// window's login.
+    private static func connectionKey(_ profile: ConnectionProfile) -> [String] {
+        [profile.credentialKey, profile.domain, profile.database,
+         profile.applicationIntentReadOnly ? "read-only" : "read-write"].map { $0.lowercased() }
     }
 
     func closeAll() {
@@ -140,22 +143,34 @@ final class EndpointSelection: ObservableObject {
     /// somewhere else first.
     @Published var passwordPrompt: ConnectionProfile?
 
+    /// Counts `loadDatabases` calls. A server picked and then replaced (or swapped away)
+    /// before it answered must not fill in the new server's list, error or password
+    /// prompt, so an answer is applied only while its call is the latest one and the
+    /// selection still holds the connection it asked about.
+    private var loadGeneration = 0
+
     func loadDatabases(app: AppState, pool: CompareSessionPool) async {
-        guard kind == .database, profile != nil else { return }
+        guard kind == .database, let requested = profile else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        func isCurrent() -> Bool { generation == loadGeneration && profile == requested }
         isLoadingDatabases = true
         loadError = nil
-        defer { isLoadingDatabases = false }
+        defer { if generation == loadGeneration { isLoadingDatabases = false } }
         do {
             let session = try await pool.session(for: endpoint, app: app)
             let result = try await session.metadataQuery(
                 "SELECT name FROM sys.databases WHERE HAS_DBACCESS(name) = 1 AND state = 0 ORDER BY name")
+            guard isCurrent() else { return }
             databases = (result.resultSets.first?.dictionaries() ?? []).map { $0.string("name") }
             passwordPrompt = nil
         } catch let error as CompareConnectionError {
+            guard isCurrent() else { return }
             passwordPrompt = error.profile
             loadError = nil
             databases = []
         } catch {
+            guard isCurrent() else { return }
             loadError = String(describing: error)
             databases = []
         }

@@ -226,22 +226,28 @@ public struct ServerReports: Sendable {
             """
 
         case .diskUsageByTable:
+            // sys.dm_db_partition_stats has one row per partition of every index, so rows are
+            // not counted once per allocation unit and nonclustered indexes count towards the
+            // space. Data is worked out as Table Properties does it: the heap or clustered
+            // index, plus the LOB and row-overflow pages of every index.
             return """
             SELECT SCHEMA_NAME(t.schema_id) + N'.' + t.name AS [Table],
-                   SUM(p.rows) AS [Rows],
-                   CAST(SUM(a.total_pages) * 8.0 / 1024 AS decimal(18,2)) AS [Reserved MB],
-                   CAST(SUM(a.data_pages) * 8.0 / 1024 AS decimal(18,2)) AS [Data MB],
-                   CAST((SUM(a.used_pages) - SUM(a.data_pages)) * 8.0 / 1024 AS decimal(18,2))
+                   SUM(CASE WHEN ps.index_id <= 1 THEN ps.row_count ELSE 0 END) AS [Rows],
+                   CAST(SUM(ps.reserved_page_count) * 8.0 / 1024 AS decimal(18,2)) AS [Reserved MB],
+                   CAST(SUM(d.data_pages) * 8.0 / 1024 AS decimal(18,2)) AS [Data MB],
+                   CAST((SUM(ps.used_page_count) - SUM(d.data_pages)) * 8.0 / 1024 AS decimal(18,2))
                        AS [Index MB],
-                   CAST((SUM(a.total_pages) - SUM(a.used_pages)) * 8.0 / 1024 AS decimal(18,2))
-                       AS [Unused MB]
+                   CAST((SUM(ps.reserved_page_count) - SUM(ps.used_page_count)) * 8.0 / 1024
+                        AS decimal(18,2)) AS [Unused MB]
             FROM sys.tables AS t
-            JOIN sys.indexes AS i ON i.object_id = t.object_id
-            JOIN sys.partitions AS p ON p.object_id = i.object_id AND p.index_id = i.index_id
-            JOIN sys.allocation_units AS a ON a.container_id = p.partition_id
-            WHERE i.index_id <= 1
+            JOIN sys.dm_db_partition_stats AS ps ON ps.object_id = t.object_id
+            CROSS APPLY (SELECT CASE WHEN ps.index_id <= 1
+                                     THEN ps.in_row_data_page_count + ps.lob_used_page_count
+                                          + ps.row_overflow_used_page_count
+                                     ELSE ps.lob_used_page_count + ps.row_overflow_used_page_count
+                                END AS data_pages) AS d
             GROUP BY t.schema_id, t.name
-            ORDER BY SUM(a.total_pages) DESC
+            ORDER BY SUM(ps.reserved_page_count) DESC
             """
 
         case .tableRowCounts:

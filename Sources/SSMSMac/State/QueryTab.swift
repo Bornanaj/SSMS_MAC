@@ -178,14 +178,25 @@ final class QueryTab: ObservableObject, Identifiable {
 
     // MARK: - Connection
 
+    /// Bumped by every attach and disconnect. An attach that a disconnect overtook (the
+    /// window was closed, or its server disconnected, while it was still connecting)
+    /// sees it after its next await and closes what it opened instead of keeping it:
+    /// nothing else would ever close that connection.
+    private var connectGeneration = 0
+
     func attach(session: SQLServerSession, database: String?) async {
+        connectGeneration += 1
+        let generation = connectGeneration
         isConnecting = true
         statusText = "Connecting…"
-        defer { isConnecting = false }
-
-        let info = await session.serverInfo
+        // Set before the first await, so that disconnecting this server while the window
+        // is still connecting finds the window.
         self.session = session
         self.sessionID = session.id
+        defer { if generation == connectGeneration { isConnecting = false } }
+
+        let info = await session.serverInfo
+        guard generation == connectGeneration else { return }
         self.sessionName = info.serverName.isEmpty
             ? session.profile.displayName
             : info.serverName
@@ -199,20 +210,30 @@ final class QueryTab: ObservableObject, Identifiable {
 
         do {
             let connection = try await session.openConnection(database: target)
+            guard generation == connectGeneration else {
+                try? await connection.close()
+                return
+            }
             self.connection = connection
             self.executor = QueryExecutor(connection: connection)
             self.database = connection.database
             statusText = "Connected."
             // The DMV that backs live statistics is keyed by SPID, and this window has
-            // its own connection, so its SPID is read once here.
-            if let spidResult = try? await connection.query("SELECT @@SPID AS spid;"),
-               let row = spidResult.resultSets.first?.dictionaries().first {
+            // its own connection, so its SPID is read once here. From here on a
+            // disconnect closes the connection itself; an overtaken attach only stops.
+            let spidResult = try? await connection.query("SELECT @@SPID AS spid;")
+            guard generation == connectGeneration else { return }
+            if let row = spidResult?.resultSets.first?.dictionaries().first {
                 self.spid = row.int("spid")
             }
-            self.intelliSense = await session.intelliSense
+            let provider = await session.intelliSense
+            guard generation == connectGeneration else { return }
+            self.intelliSense = provider
             await refreshDatabaseList()
+            guard generation == connectGeneration else { return }
             refreshIntelliSenseCatalog()
         } catch {
+            guard generation == connectGeneration else { return }
             statusText = "Connection failed: \(error)"
             appendLocalError("\(error)")
         }
@@ -263,8 +284,8 @@ final class QueryTab: ObservableObject, Identifiable {
         intelliSenseStatus = "IntelliSense: reading \(target)…"
         catalogTask = Task { [weak self] in
             do {
-                let catalog = try await intelliSense.refresh(database: target, force: force) { count in
-                    Task { @MainActor [weak self] in
+                let catalog = try await intelliSense.refresh(database: target, force: force) { [weak self] count in
+                    Task { @MainActor in
                         guard self?.isLoadingCatalog == true else { return }
                         self?.intelliSenseStatus = "IntelliSense: \(count) objects, "
                             + "reading columns…"
@@ -357,17 +378,35 @@ final class QueryTab: ObservableObject, Identifiable {
     }
 
     func disconnect() async {
+        // An attach still under way sees this and closes what it opens.
+        connectGeneration += 1
+        isConnecting = false
         executionTask?.cancel()
         completionTask?.cancel()
         catalogTask?.cancel()
         liveStatsTask?.cancel()
-        if let connection { try? await connection.close() }
+        // A cancelled catalog read leaves the spinner to the read that replaced it, and
+        // after a disconnect nothing replaces it. A disconnected window has no catalog to
+        // read or refresh either: the provider would quietly open a connection of its own.
+        catalogTask = nil
+        isLoadingCatalog = false
+        intelliSenseStatus = ""
+        intelliSense = nil
+        // Nothing asks for completions again, so what was last offered would stay in the
+        // popup for good; with none cached the editor falls back to keywords.
+        completionItems = []
+        completionIsMemberContext = false
+        completionMessage = nil
+        // Everything is cleared before the await, so nothing that runs while the
+        // connection closes sees a half-disconnected window.
+        let closing = connection
         connection = nil
         executor = nil
         session = nil
         sessionID = nil
         sessionName = "Not connected"
         statusText = "Disconnected."
+        if let closing { try? await closing.close() }
     }
 
     // MARK: - Execution
@@ -405,8 +444,8 @@ final class QueryTab: ObservableObject, Identifiable {
 
         executionTask = Task { [weak self] in
             guard let self else { return }
-            let sink: @Sendable (QueryEvent) -> Void = { event in
-                Task { @MainActor [weak self] in self?.handle(event) }
+            let sink: @Sendable (QueryEvent) -> Void = { [weak self] event in
+                Task { @MainActor in self?.handle(event) }
             }
             do {
                 _ = try await executor.execute(script: script, options: options, onEvent: sink)

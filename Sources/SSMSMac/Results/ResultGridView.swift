@@ -138,8 +138,11 @@ struct ResultGridView: NSViewRepresentable {
                 field.alignment = .left
             } else {
                 var text = value.displayString(nullText: settings.gridNullText)
-                if text.count > settings.gridMaxCharsPerCell {
-                    text = String(text.prefix(settings.gridMaxCharsPerCell))
+                // Zero or less is "no limit", the way -1 is typed for it elsewhere; a
+                // negative length made String.prefix trap on the first cell.
+                let limit = settings.gridMaxCharsPerCell
+                if limit > 0, text.count > limit {
+                    text = String(text.prefix(limit))
                 }
                 // Grids show one line per row; embedded newlines would break alignment.
                 field.stringValue = text.replacingOccurrences(of: "\n", with: " ")

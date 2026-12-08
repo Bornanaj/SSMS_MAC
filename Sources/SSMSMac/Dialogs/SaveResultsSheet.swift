@@ -150,20 +150,10 @@ struct SaveResultsSheet: View {
         do {
             let exporter = ResultExporter()
             if allResultSets && tab.resultSets.count > 1 {
-                guard !format.isBinary else {
-                    // One sheet per result set is not something the writer does, and a
-                    // concatenated zip is not a workbook.
-                    throw SaveError.multipleSetsUnsupported
-                }
-                var blocks: [String] = []
-                for result in tab.resultSets {
-                    var perSet = options
-                    perSet.tableName = "\(options.tableName)_\(result.ordinal)"
-                    blocks.append(try exporter.string(columns: result.columns, rows: result.rows,
-                                                      format: format, options: perSet))
-                }
-                let joined = blocks.joined(separator: format == .sqlInsert ? "\nGO\n" : "\n\n")
-                try Data(joined.utf8).write(to: url, options: .atomic)
+                // The exporter refuses the formats a second set would make unreadable (JSON,
+                // XML, HTML, Excel) and encodes the file as it does a single set.
+                let sets = tab.resultSets.map { (columns: $0.columns, rows: $0.rows) }
+                try exporter.data(resultSets: sets, format: format, options: options).write(to: url, options: .atomic)
             } else {
                 guard let model else { throw SaveError.noResultSet }
                 try exporter.export(columns: model.columns, rows: model.rows,
@@ -187,15 +177,11 @@ struct SaveResultsSheet: View {
 
     enum SaveError: Error, CustomStringConvertible {
         case noResultSet
-        case multipleSetsUnsupported
 
         var description: String {
             switch self {
             case .noResultSet:
                 return "There is no result set to write."
-            case .multipleSetsUnsupported:
-                return "An Excel workbook holds one result set. Save each one on its own, "
-                    + "or pick a text format."
             }
         }
     }

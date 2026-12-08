@@ -31,7 +31,8 @@ public enum TDSAuthentication: Sendable {
 public struct TDSConfiguration: Sendable {
     public var host: String
     public var port: Int
-    /// Named instance; when set the port is resolved through the SQL Browser service.
+    /// Named instance; its port is resolved through the SQL Browser service unless the
+    /// configuration names a port of its own (see `resolvesPortThroughBrowser`).
     public var instanceName: String?
     public var database: String
     public var authentication: TDSAuthentication
@@ -83,6 +84,15 @@ public struct TDSConfiguration: Sendable {
         self.multiSubnetFailover = multiSubnetFailover
         self.enableUTF8 = enableUTF8
         self.language = language
+    }
+
+    /// Whether connecting asks the SQL Browser for the instance's port. A port that was
+    /// given wins, as in SSMS: typing one is how people reach an instance whose Browser
+    /// is stopped or behind a firewall. 1433 is also the default, so it cannot be told
+    /// apart from no port at all, and a named instance on it still asks.
+    public var resolvesPortThroughBrowser: Bool {
+        guard let instance = instanceName, !instance.isEmpty else { return false }
+        return port == 1433
     }
 
     /// Parse the "server name" field the way SSMS does:

@@ -31,6 +31,9 @@ public enum TSQLStatements {
         /// later SELECT or SET continues it.
         var statementKeyword = ""
         var sawValues = false
+        /// CASE expressions open at depth zero. Their ELSE and END belong to the
+        /// expression, not to an IF … ELSE or a BEGIN … END, so they start nothing.
+        var caseDepth = 0
 
         for (index, token) in tokens.enumerated() {
             if token.kind == .punctuation {
@@ -42,6 +45,7 @@ public enum TSQLStatements {
                     statementKeyword = ""
                     sawValues = false
                     depth = 0
+                    caseDepth = 0
                 default: break
                 }
                 continue
@@ -55,7 +59,16 @@ public enum TSQLStatements {
                 if index + 1 < tokens.count { starts.append(index + 1) }
                 statementKeyword = ""
                 sawValues = false
+                caseDepth = 0
                 continue
+            }
+
+            if token.kind == .keyword {
+                if word == "CASE" { caseDepth += 1; continue }
+                if caseDepth > 0, word == "ELSE" || word == "END" {
+                    if word == "END" { caseDepth -= 1 }
+                    continue
+                }
             }
 
             guard token.kind == .keyword || token.kind == .identifier,
@@ -70,9 +83,13 @@ public enum TSQLStatements {
             }
             switch word {
             case "SELECT":
-                // A UNION branch, or the SELECT that feeds an INSERT, continues.
+                // A UNION branch, or the SELECT that feeds an INSERT, continues. Only
+                // the first SELECT feeds it: the next one is a query of its own.
                 if ["UNION", "ALL", "EXCEPT", "INTERSECT"].contains(previous) { continue }
-                if statementKeyword == "INSERT" && !sawValues { continue }
+                if statementKeyword == "INSERT" && !sawValues {
+                    statementKeyword = "INSERT SELECT"
+                    continue
+                }
             case "SET":
                 if statementKeyword == "UPDATE" || statementKeyword == "MERGE" { continue }
             case "WITH":
@@ -88,6 +105,8 @@ public enum TSQLStatements {
             if index > 0 && starts.last != index { starts.append(index) }
             statementKeyword = word
             sawValues = false
+            // A CASE still being typed must not swallow the statements after it.
+            caseDepth = 0
         }
         return starts
     }

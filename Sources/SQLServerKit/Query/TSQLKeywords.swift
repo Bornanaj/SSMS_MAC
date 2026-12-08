@@ -43,6 +43,21 @@ public enum TSQLKeywords {
         "CONTROL", "TAKE", "OWNERSHIP", "ALTERANY", "DATABASES", "DEFINITION"
     ]
 
+    /// The words on the list above that T-SQL does not reserve and that are plausible
+    /// names. They are keywords in some places and names in others — a column can be
+    /// called Owner, Login, First, Rows or Partition — so they are coloured like keywords,
+    /// a select list can name a column with one, and the formatter re-cases them only
+    /// where they are certainly keywords (`SQLFormatter.isKeywordPosition`). Unreserved
+    /// words nobody names a column after (NOLOCK, TRY, APPLY, RECOMPILE…) are left out,
+    /// so they are treated like the reserved ones.
+    static let contextual: Set<String> = [
+        "OUTPUT", "OUT", "RETURNS", "AFTER", "INCLUDE", "PARTITION", "RANGE", "ROWS", "OFFSET",
+        "NEXT", "ONLY", "FIRST", "LAST", "NULLS", "SEQUENCE", "CACHE", "FAST", "MASKED",
+        "ENCRYPTED", "PERIOD", "GENERATED", "ALWAYS", "HIDDEN", "CONCAT", "ONLINE", "RESUMABLE",
+        "ENCRYPTION", "CALLER", "SELF", "OWNER", "LOGIN", "PASSWORD", "SID", "ROLE", "MEMBER",
+        "CONNECT", "CONTROL", "TAKE", "OWNERSHIP", "DATABASES", "DEFINITION"
+    ]
+
     public static let dataTypes: Set<String> = [
         "BIGINT", "BINARY", "BIT", "CHAR", "CHARACTER", "DATE", "DATETIME", "DATETIME2",
         "DATETIMEOFFSET", "DEC", "DECIMAL", "FLOAT", "GEOGRAPHY", "GEOMETRY", "HIERARCHYID",

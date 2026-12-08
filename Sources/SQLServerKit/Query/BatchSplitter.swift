@@ -48,7 +48,9 @@ public enum BatchSplitter {
             while previous >= 0 {
                 let candidate = tokens[previous]
                 if candidate.kind == .whitespace {
-                    if candidate.text.contains("\n") { break }
+                    // Scalars, not Characters: a Windows "\r\n" is one Character, and
+                    // `contains("\n")` does not see the line break inside it.
+                    if candidate.text.unicodeScalars.contains("\n") { break }
                     previous -= 1
                     continue
                 }
@@ -71,7 +73,7 @@ public enum BatchSplitter {
             while next < tokens.count {
                 let candidate = tokens[next]
                 if candidate.kind == .whitespace {
-                    if candidate.text.contains("\n") { break }
+                    if candidate.text.unicodeScalars.contains("\n") { break }
                     next += 1
                     continue
                 }
@@ -101,12 +103,26 @@ public enum BatchSplitter {
         var cursor = 0
         var batchIndex = 0
 
+        // Batches come in document order, so line numbers are counted on from where the
+        // last one was found. Counting from the top for every batch made a script with
+        // thousands of GOs quadratic.
+        var lineOffset = 0
+        var lineAtOffset = 1
+        func line(at offset: Int) -> Int {
+            if offset < lineOffset { lineOffset = 0; lineAtOffset = 1 }
+            while lineOffset < offset && lineOffset < utf16.count {
+                if utf16[lineOffset] == 10 { lineAtOffset += 1 }
+                lineOffset += 1
+            }
+            return lineAtOffset
+        }
+
         func appendBatch(from start: Int, to end: Int, repeats: Int) {
             guard end >= start else { return }
             let text = String(decoding: utf16[start..<end], as: UTF16.self)
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            let startLine = lineNumber(of: start, in: utf16)
-            let endLine = lineNumber(of: max(start, end - 1), in: utf16)
+            let startLine = line(at: start)
+            let endLine = line(at: max(start, end - 1))
             batches.append(SQLBatch(index: batchIndex, text: text,
                                     startLine: startLine, endLine: endLine, repeatCount: repeats))
             batchIndex += 1
@@ -119,16 +135,6 @@ public enum BatchSplitter {
         appendBatch(from: cursor, to: utf16.count, repeats: 1)
 
         return batches
-    }
-
-    static func lineNumber(of offset: Int, in utf16: [UInt16]) -> Int {
-        var line = 1
-        var i = 0
-        while i < offset && i < utf16.count {
-            if utf16[i] == 10 { line += 1 }
-            i += 1
-        }
-        return line
     }
 
     /// The statement that surrounds `offset`, used for "execute the current statement".

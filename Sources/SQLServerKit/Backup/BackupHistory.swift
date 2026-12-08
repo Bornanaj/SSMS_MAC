@@ -377,6 +377,8 @@ public struct BackupHistoryReader: Sendable {
                 + "JOIN sys.availability_groups AS ag ON ag.group_id = adc.group_id "
                 + "WHERE adc.database_name = d.name), N'')"
             : "N''"
+        // A backup written to NUL, as the Compression Analyzer's are, left nothing to restore,
+        // so it never counts as the last backup.
         let sql = """
         SELECT d.name, d.database_id, d.state_desc, d.recovery_model_desc,
                CAST(d.is_read_only AS int) AS is_read_only, CAST(d.is_in_standby AS int) AS is_standby,
@@ -390,11 +392,15 @@ public struct BackupHistoryReader: Sendable {
                \(hadr) AS ag_name
         FROM sys.databases AS d
         LEFT JOIN sys.database_recovery_status AS drs ON drs.database_id = d.database_id
-        LEFT JOIN (SELECT database_name,
-                          MAX(CASE WHEN type = 'D' THEN backup_finish_date END) AS last_full,
-                          MAX(CASE WHEN type = 'I' THEN backup_finish_date END) AS last_diff,
-                          MAX(CASE WHEN type = 'L' THEN backup_finish_date END) AS last_log
-                   FROM msdb.dbo.backupset GROUP BY database_name) AS b ON b.database_name = d.name
+        LEFT JOIN (SELECT bs.database_name,
+                          MAX(CASE WHEN bs.type = 'D' THEN bs.backup_finish_date END) AS last_full,
+                          MAX(CASE WHEN bs.type = 'I' THEN bs.backup_finish_date END) AS last_diff,
+                          MAX(CASE WHEN bs.type = 'L' THEN bs.backup_finish_date END) AS last_log
+                   FROM msdb.dbo.backupset AS bs
+                   WHERE NOT EXISTS (SELECT 1 FROM msdb.dbo.backupmediafamily AS mf
+                                     WHERE mf.media_set_id = bs.media_set_id
+                                       AND UPPER(mf.physical_device_name) IN (N'NUL', N'NUL:'))
+                   GROUP BY bs.database_name) AS b ON b.database_name = d.name
         WHERE d.database_id <> 2
         ORDER BY CASE WHEN d.database_id <= 4 THEN 0 ELSE 1 END, d.name;
         """

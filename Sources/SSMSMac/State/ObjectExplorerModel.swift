@@ -16,10 +16,16 @@ final class ObjectExplorerModel: ObservableObject {
 
     private var servicesBySession: [UUID: MetadataService] = [:]
     private var nodeIndex: [String: ObjectExplorerNode] = [:]
+    /// One token per `addServer`. A listing that comes back after its server was removed
+    /// is dropped rather than written into the tree: reconnecting the same saved
+    /// connection reuses the same node ids, and the stale "Not connected" listing kept
+    /// the folder empty, because a folder with a listing is never read again on expand.
+    private var serverEpochs: [UUID: UUID] = [:]
 
     func addServer(session: SQLServerSession) async {
         let service = MetadataService(session: session)
         servicesBySession[session.id] = service
+        serverEpochs[session.id] = UUID()
         let root = await service.rootNode()
         nodeIndex[root.id] = root
         roots.append(root)
@@ -29,9 +35,12 @@ final class ObjectExplorerModel: ObservableObject {
 
     func removeServer(sessionID: UUID) {
         servicesBySession[sessionID] = nil
+        serverEpochs[sessionID] = nil
         let prefix = sessionID.uuidString
         roots.removeAll { $0.id.hasPrefix(prefix) }
         for key in childrenByID.keys where key.hasPrefix(prefix) { childrenByID[key] = nil }
+        for key in errorsByID.keys where key.hasPrefix(prefix) { errorsByID[key] = nil }
+        loadingIDs = loadingIDs.filter { !$0.hasPrefix(prefix) }
         expandedIDs = expandedIDs.filter { !$0.hasPrefix(prefix) }
         nodeIndex = nodeIndex.filter { !$0.key.hasPrefix(prefix) }
     }
@@ -60,10 +69,9 @@ final class ObjectExplorerModel: ObservableObject {
         await load(node, reloadingExpandedChildren: false)
     }
 
-    /// Lists `node` again, together with everything open underneath it. Node ids are
-    /// paths, so the listings cached for its descendants are the keys that start with
-    /// its own id; dropping only the node's own entry left a table's open Columns
-    /// folder showing the columns from before the change.
+    /// Lists `node` again, together with everything open underneath it. Every listing
+    /// cached beneath it is forgotten first: dropping only the node's own entry left a
+    /// table's open Columns folder showing the columns from before the change.
     func refresh(_ node: ObjectExplorerNode) async {
         forgetSubtree(of: node.id)
         await load(node, reloadingExpandedChildren: true)
@@ -106,10 +114,18 @@ final class ObjectExplorerModel: ObservableObject {
         }
     }
 
+    /// The cached tree is walked, because ids are not always paths: a database is
+    /// "<session>/db:<name>", not under the Databases folder's id, so a collapsed
+    /// database kept its old listings through a refresh of Databases. The prefix sweep
+    /// still catches listings that no parent lists any more.
     private func forgetSubtree(of id: String) {
+        var pending = [id]
+        while let current = pending.popLast() {
+            pending += (childrenByID[current] ?? []).map(\.id)
+            childrenByID[current] = nil
+            errorsByID[current] = nil
+        }
         let prefix = id + "/"
-        childrenByID[id] = nil
-        errorsByID[id] = nil
         for key in childrenByID.keys where key.hasPrefix(prefix) { childrenByID[key] = nil }
         for key in errorsByID.keys where key.hasPrefix(prefix) { errorsByID[key] = nil }
     }
@@ -120,20 +136,28 @@ final class ObjectExplorerModel: ObservableObject {
     /// nothing else would ever fill an empty one in.
     private func load(_ node: ObjectExplorerNode, reloadingExpandedChildren: Bool) async {
         guard let sessionID = sessionID(for: node), let service = servicesBySession[sessionID] else { return }
+        let epoch = serverEpochs[sessionID]
+        func isCurrent() -> Bool { serverEpochs[sessionID] == epoch }
         loadingIDs.insert(node.id)
-        defer { loadingIDs.remove(node.id) }
+        defer { if isCurrent() { loadingIDs.remove(node.id) } }
 
         var options = ObjectExplorerOptions()
         options.showSystemObjects = showSystemObjects
-        options.nameFilter = filterText.isEmpty ? nil : filterText
+        // The filter narrows the listings it is typed for, not the databases on the way
+        // to them: "Customers" matched no database name, so it hid ShopDemo and the very
+        // table it was looking for.
+        let listsDatabases = node.folder == .databases || node.folder == .systemDatabases
+        options.nameFilter = filterText.isEmpty || listsDatabases ? nil : filterText
 
         let result: [ObjectExplorerNode]
         do {
             result = try await service.children(of: node, options: options)
+            guard isCurrent() else { return }
             for child in result { nodeIndex[child.id] = child }
             childrenByID[node.id] = result
             errorsByID[node.id] = nil
         } catch {
+            guard isCurrent() else { return }
             childrenByID[node.id] = []
             errorsByID[node.id] = String(describing: error)
             return
