@@ -29,16 +29,134 @@ public struct ImportPreview: Sendable {
     public var columns: [ImportColumnMapping]
     public var sampleRows: [[String]]
     public var estimatedRowCount: Int
-    public var encodingName: String
+    /// The encoding the file was read with, detected or chosen. The import reads the file
+    /// the same way, so the rows it loads are the rows the preview showed.
+    public var encoding: FlatFileEncoding
+    public var encodingName: String { encoding.name }
 
     public init(detectedDelimiter: String, hasHeaderRow: Bool, columns: [ImportColumnMapping],
-                sampleRows: [[String]], estimatedRowCount: Int, encodingName: String) {
+                sampleRows: [[String]], estimatedRowCount: Int, encoding: FlatFileEncoding) {
         self.detectedDelimiter = detectedDelimiter
         self.hasHeaderRow = hasHeaderRow
         self.columns = columns
         self.sampleRows = sampleRows
         self.estimatedRowCount = estimatedRowCount
-        self.encodingName = encodingName
+        self.encoding = encoding
+    }
+}
+
+/// A text encoding a flat file can be read with: the one detection picks, or the one chosen
+/// when that guess is wrong.
+public enum FlatFileEncoding: String, CaseIterable, Sendable, Hashable, Identifiable {
+    case utf8 = "UTF-8"
+    case utf16LittleEndian = "UTF-16 LE"
+    case utf16BigEndian = "UTF-16 BE"
+    case windows1252 = "Windows-1252"
+    case windows1256 = "Windows-1256"
+    case windows1250 = "Windows-1250"
+    case windows1251 = "Windows-1251"
+    case windows1253 = "Windows-1253"
+    case windows1254 = "Windows-1254"
+    case isoLatin1 = "ISO-8859-1"
+
+    public var id: String { rawValue }
+
+    /// What the preview reports and tdscli's --encoding takes.
+    public var name: String { rawValue }
+
+    /// The name with the languages it is for, as the wizard lists it.
+    public var displayName: String {
+        switch self {
+        case .windows1252: return "Windows-1252 (Western European)"
+        case .windows1256: return "Windows-1256 (Arabic, Persian)"
+        case .windows1250: return "Windows-1250 (Central European)"
+        case .windows1251: return "Windows-1251 (Cyrillic)"
+        case .windows1253: return "Windows-1253 (Greek)"
+        case .windows1254: return "Windows-1254 (Turkish)"
+        case .isoLatin1: return "ISO-8859-1 (Latin-1)"
+        case .utf8, .utf16LittleEndian, .utf16BigEndian: return rawValue
+        }
+    }
+
+    /// A name as it is typed on a command line: any case, with or without the dashes and
+    /// spaces, and a Windows code page by its number (1256, cp1256). UTF-16 alone is
+    /// little-endian, as Windows writes it.
+    public init?(name: String) {
+        func key(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
+        var typed = key(name)
+        if typed.hasPrefix("cp") { typed = "windows" + typed.dropFirst(2) }
+        if !typed.isEmpty, typed.allSatisfy(\.isNumber) { typed = "windows" + typed }
+        switch typed {
+        case "utf16", "unicode": self = .utf16LittleEndian
+        case "latin1": self = .isoLatin1
+        default:
+            guard let match = FlatFileEncoding.allCases.first(where: { key($0.rawValue) == typed }) else {
+                return nil
+            }
+            self = match
+        }
+    }
+
+    /// The text of `data` in this encoding, or nil when the bytes are not text in it. A byte
+    /// order mark of this encoding is not part of the text.
+    func decode(_ data: Data) -> String? {
+        switch self {
+        case .utf8:
+            return String(data: data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data,
+                          encoding: .utf8)
+        case .utf16LittleEndian:
+            return String(data: data.starts(with: [0xFF, 0xFE]) ? data.dropFirst(2) : data,
+                          encoding: .utf16LittleEndian)
+        case .utf16BigEndian:
+            return String(data: data.starts(with: [0xFE, 0xFF]) ? data.dropFirst(2) : data,
+                          encoding: .utf16BigEndian)
+        case .windows1256: return Windows1256.decode(data)
+        case .windows1252: return String(data: data, encoding: .windowsCP1252)
+        case .windows1250: return String(data: data, encoding: .windowsCP1250)
+        case .windows1251: return String(data: data, encoding: .windowsCP1251)
+        case .windows1253: return String(data: data, encoding: .windowsCP1253)
+        case .windows1254: return String(data: data, encoding: .windowsCP1254)
+        case .isoLatin1: return String(data: data, encoding: .isoLatin1)
+        }
+    }
+}
+
+/// Microsoft's code page 1256, written out rather than taken from Foundation. Apple's
+/// Windows-1256 predates the eight letters Microsoft added for Persian and Urdu (0x8A ٹ,
+/// 0x8F ڈ, 0x98 ک, 0x9A ڑ, 0x9F ں, 0xAA ھ, 0xC0 ہ, 0xFF ے), so `String(data:encoding:)`
+/// refuses any text with ک in it, which is nearly every Persian file. Every byte has a
+/// character here, so decoding never fails.
+enum Windows1256 {
+    /// The characters of 0x80…0xFF, as Microsoft's table (and iconv's CP1256) maps them;
+    /// 0x00…0x7F are ASCII.
+    static let upperHalf: [UInt16] = [
+        0x20AC, 0x067E, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,  // 0x80
+        0x02C6, 0x2030, 0x0679, 0x2039, 0x0152, 0x0686, 0x0698, 0x0688,  // 0x88
+        0x06AF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,  // 0x90
+        0x06A9, 0x2122, 0x0691, 0x203A, 0x0153, 0x200C, 0x200D, 0x06BA,  // 0x98
+        0x00A0, 0x060C, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,  // 0xA0
+        0x00A8, 0x00A9, 0x06BE, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,  // 0xA8
+        0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7,  // 0xB0
+        0x00B8, 0x00B9, 0x061B, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x061F,  // 0xB8
+        0x06C1, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627,  // 0xC0
+        0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F,  // 0xC8
+        0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x00D7,  // 0xD0
+        0x0637, 0x0638, 0x0639, 0x063A, 0x0640, 0x0641, 0x0642, 0x0643,  // 0xD8
+        0x00E0, 0x0644, 0x00E2, 0x0645, 0x0646, 0x0647, 0x0648, 0x00E7,  // 0xE0
+        0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x0649, 0x064A, 0x00EE, 0x00EF,  // 0xE8
+        0x064B, 0x064C, 0x064D, 0x064E, 0x00F4, 0x064F, 0x0650, 0x00F7,  // 0xF0
+        0x0651, 0x00F9, 0x0652, 0x00FB, 0x00FC, 0x200E, 0x200F, 0x06D2   // 0xF8
+    ]
+
+    static func character(_ byte: UInt8) -> UInt16 {
+        byte < 0x80 ? UInt16(byte) : upperHalf[Int(byte) - 0x80]
+    }
+
+    static func decode(_ data: Data) -> String {
+        var units: [UInt16] = []
+        units.reserveCapacity(data.count)
+        for byte in data { units.append(character(byte)) }
+        return String(decoding: units, as: UTF16.self)
     }
 }
 
@@ -53,8 +171,10 @@ public struct FlatFileImporter: Sendable {
 
     // MARK: - Preview
 
-    public func preview(url: URL, sampleRows: Int = 100) throws -> ImportPreview {
-        let (text, encodingName) = try FlatFileImporter.readText(at: url)
+    /// `encoding` reads the file with that encoding instead of the detected one.
+    public func preview(url: URL, sampleRows: Int = 100,
+                        encoding: FlatFileEncoding? = nil) throws -> ImportPreview {
+        let (text, usedEncoding) = try FlatFileImporter.decode(Data(contentsOf: url), encoding: encoding)
         let delimiter = FlatFileImporter.sniffDelimiter(in: text)
         var rows = CSVParser.parse(text, delimiter: Character(delimiter), limit: sampleRows + 1)
         guard !rows.isEmpty else {
@@ -98,7 +218,7 @@ public struct FlatFileImporter: Sendable {
                              columns: mappings,
                              sampleRows: Array(rows.prefix(sampleRows)),
                              estimatedRowCount: estimated,
-                             encodingName: encodingName)
+                             encoding: usedEncoding)
     }
 
     /// The file size divided by the average size of the sampled rows. Exact when the
@@ -129,12 +249,16 @@ public struct FlatFileImporter: Sendable {
         return "CREATE TABLE \(SQLIdentifier.quote(schema: schema, name: table)) (\n\(columns)\n);\n"
     }
 
+    /// The file is read with `encoding`, or else with the encoding the preview used, never
+    /// detected afresh: an encoding chosen for the preview holds for the import too.
     @discardableResult
     public func importFile(url: URL, database: String, schema: String, table: String,
-                           preview: ImportPreview, createTable: Bool, truncateFirst: Bool,
+                           preview: ImportPreview, encoding: FlatFileEncoding? = nil,
+                           createTable: Bool, truncateFirst: Bool,
                            batchSize: Int = 500,
                            progress: @escaping @Sendable (Double, Int) -> Void) async throws -> Int {
-        let (text, _) = try FlatFileImporter.readText(at: url)
+        let (text, _) = try FlatFileImporter.decode(Data(contentsOf: url),
+                                                    encoding: encoding ?? preview.encoding)
         var rows = CSVParser.parse(text, delimiter: Character(preview.detectedDelimiter), limit: 0)
         if preview.hasHeaderRow, !rows.isEmpty { rows.removeFirst() }
 
@@ -203,31 +327,111 @@ public struct FlatFileImporter: Sendable {
 
     // MARK: - File reading
 
-    public static func readText(at url: URL) throws -> (text: String, encodingName: String) {
-        let data = try Data(contentsOf: url)
+    /// The file's text and the name of the encoding it was read with. `encoding` reads it
+    /// with that one, whatever detection would say.
+    public static func readText(at url: URL,
+                                encoding: FlatFileEncoding? = nil) throws -> (text: String, encodingName: String) {
+        let (text, usedEncoding) = try decode(Data(contentsOf: url), encoding: encoding)
+        return (text, usedEncoding.name)
+    }
 
-        // Honour a BOM when there is one; otherwise try UTF-8 then fall back to Windows-1252,
-        // which is what most exported CSVs actually are.
-        if data.count >= 2, data[0] == 0xFF, data[1] == 0xFE {
-            let body = data.dropFirst(2)
-            if let text = String(data: body, encoding: .utf16LittleEndian) {
-                return (text, "UTF-16 LE")
+    /// `data` as text, and the encoding that read it.
+    ///
+    /// A chosen `encoding` is used as it is: bytes that are not text in it are an error, not
+    /// a reason to try another, because that would import something other than what was
+    /// chosen. Otherwise a byte order mark decides; then UTF-8, when the bytes are valid
+    /// UTF-8; then Windows-1256 or Windows-1252, as `legacyEncoding(of:)` judges; and
+    /// ISO-8859-1 for a file holding a byte Windows-1252 leaves undefined.
+    public static func decode(_ data: Data,
+                              encoding: FlatFileEncoding? = nil) throws -> (text: String, encoding: FlatFileEncoding) {
+        if let encoding {
+            guard let text = encoding.decode(data) else {
+                throw SQLServerError.unsupportedOperation(
+                    "The file is not \(encoding.name) text. Choose another encoding.")
             }
+            return (text, encoding)
         }
-        if data.count >= 2, data[0] == 0xFE, data[1] == 0xFF {
-            let body = data.dropFirst(2)
-            if let text = String(data: body, encoding: .utf16BigEndian) {
-                return (text, "UTF-16 BE")
-            }
+        if data.starts(with: [0xFF, 0xFE]), let text = FlatFileEncoding.utf16LittleEndian.decode(data) {
+            return (text, .utf16LittleEndian)
         }
-        if data.count >= 3, data[0] == 0xEF, data[1] == 0xBB, data[2] == 0xBF {
-            let body = data.dropFirst(3)
-            if let text = String(data: body, encoding: .utf8) { return (text, "UTF-8") }
+        if data.starts(with: [0xFE, 0xFF]), let text = FlatFileEncoding.utf16BigEndian.decode(data) {
+            return (text, .utf16BigEndian)
         }
-        if let text = String(data: data, encoding: .utf8) { return (text, "UTF-8") }
-        if let text = String(data: data, encoding: .windowsCP1252) { return (text, "Windows-1252") }
-        if let text = String(data: data, encoding: .isoLatin1) { return (text, "ISO-8859-1") }
+        if let text = FlatFileEncoding.utf8.decode(data) { return (text, .utf8) }
+        let legacy = legacyEncoding(of: data)
+        if let text = legacy.decode(data) { return (text, legacy) }
+        if let text = FlatFileEncoding.isoLatin1.decode(data) { return (text, .isoLatin1) }
         throw SQLServerError.unsupportedOperation("The file's text encoding could not be determined.")
+    }
+
+    /// Windows-1256 or Windows-1252, for bytes that are neither UTF-8 nor marked by a byte
+    /// order mark: what Excel saves as "CSV (Comma delimited)" on Persian or Arabic Windows,
+    /// and on Western European Windows.
+    ///
+    /// Both code pages give almost every byte a character, so trying one rules nothing out;
+    /// what the bytes above 0x7F spell decides instead. Arabic script in 1256 is written in
+    /// nothing but those bytes, so its words are runs of them standing between spaces, digits
+    /// and punctuation. Western European text in 1252 uses them for an accented letter inside
+    /// an ASCII word: Müller, año, garçon. Each maximal run of bytes above 0x7F counts once:
+    ///
+    /// - for 1256 when no ASCII letter touches it, every byte in it is Arabic script in 1256
+    ///   (a letter, a vowel mark, tatweel, ZWNJ, ZWJ, a direction mark, Arabic punctuation,
+    ///   or the « » that Persian quotes with) and at least two of them are letters;
+    /// - for 1252 when an ASCII letter touches it and every byte in it is a letter in 1252.
+    ///
+    /// 1256 needs more runs than 1252; a tie, including a file with neither, stays 1252 as
+    /// before. The bytes 1252 leaves undefined (0x81 پ, 0x8D چ, 0x90 گ, 0x9D ZWNJ in 1256)
+    /// need no rule of their own: they sit inside Persian words. Any other code page, or a
+    /// file this misjudges, is read by choosing its encoding.
+    static func legacyEncoding(of data: Data) -> FlatFileEncoding {
+        func isASCIILetter(_ byte: UInt8) -> Bool {
+            (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+        }
+        /// Š Œ Ž š œ ž Ÿ ƒ ª µ º, and À to ÿ except × and ÷.
+        func isWindows1252Letter(_ byte: UInt8) -> Bool {
+            switch byte {
+            case 0x83, 0x8A, 0x8C, 0x8E, 0x9A, 0x9C, 0x9E, 0x9F, 0xAA, 0xB5, 0xBA: return true
+            case 0xC0...0xFF: return byte != 0xD7 && byte != 0xF7
+            default: return false
+            }
+        }
+
+        var arabicWords = 0
+        var latinWords = 0
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var index = 0
+            while index < bytes.count {
+                guard bytes[index] >= 0x80 else {
+                    index += 1
+                    continue
+                }
+                let start = index
+                var letters = 0
+                var arabicScript = true
+                var latinLetters = true
+                while index < bytes.count, bytes[index] >= 0x80 {
+                    let character = Windows1256.character(bytes[index])
+                    switch character {
+                    case 0x00AB, 0x00BB, 0x060C, 0x061B, 0x061F, 0x0640, 0x064B...0x0652, 0x200C...0x200F:
+                        break
+                    case 0x0621...0x06FF:
+                        letters += 1
+                    default:
+                        arabicScript = false
+                    }
+                    if !isWindows1252Letter(bytes[index]) { latinLetters = false }
+                    index += 1
+                }
+                let touchesLetter = (start > 0 && isASCIILetter(bytes[start - 1]))
+                    || (index < bytes.count && isASCIILetter(bytes[index]))
+                if touchesLetter {
+                    if latinLetters { latinWords += 1 }
+                } else if arabicScript && letters >= 2 {
+                    arabicWords += 1
+                }
+            }
+        }
+        return arabicWords > latinWords ? .windows1256 : .windows1252
     }
 
     /// Pick the delimiter that yields the most consistent field count across sample lines.

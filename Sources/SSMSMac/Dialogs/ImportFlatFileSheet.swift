@@ -10,6 +10,8 @@ struct ImportFlatFileSheet: View {
 
     @State private var fileURL: URL?
     @State private var preview: ImportPreview?
+    /// nil reads the file with the detected encoding.
+    @State private var encodingChoice: FlatFileEncoding?
     @State private var schema = "dbo"
     @State private var tableName = ""
     @State private var createTable = true
@@ -46,6 +48,8 @@ struct ImportFlatFileSheet: View {
             case .success(let urls):
                 guard let url = urls.first else { return }
                 fileURL = url
+                // Each file starts out with its own detected encoding.
+                encodingChoice = nil
                 loadPreview(url)
             case .failure(let error):
                 statusText = String(describing: error)
@@ -74,10 +78,36 @@ struct ImportFlatFileSheet: View {
                 .truncationMode(.middle)
                 .foregroundStyle(fileURL == nil ? .secondary : .primary)
             Spacer()
+            // Here rather than with the preview's details, so it stays on screen when the
+            // file cannot be read with the encoding chosen.
+            Picker("Encoding", selection: encodingSelection) {
+                Text(automaticEncodingLabel).tag(FlatFileEncoding?.none)
+                Divider()
+                ForEach(FlatFileEncoding.allCases) { encoding in
+                    Text(encoding.displayName).tag(FlatFileEncoding?.some(encoding))
+                }
+            }
+            .frame(width: 300)
+            .disabled(fileURL == nil || isRunning)
             Button("Choose File…") { showFileImporter = true }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    /// Choosing an encoding reads the file again with it, so the sample rows show the text
+    /// the import will load.
+    private var encodingSelection: Binding<FlatFileEncoding?> {
+        Binding(get: { encodingChoice },
+                set: { choice in
+                    encodingChoice = choice
+                    if let fileURL { loadPreview(fileURL) }
+                })
+    }
+
+    private var automaticEncodingLabel: String {
+        guard encodingChoice == nil, let preview else { return "Automatic" }
+        return "Automatic (\(preview.encodingName))"
     }
 
     @ViewBuilder
@@ -179,7 +209,7 @@ struct ImportFlatFileSheet: View {
     private func loadPreview(_ url: URL) {
         do {
             let importer = FlatFileImporter(session: server.session)
-            let result = try importer.preview(url: url, sampleRows: 50)
+            let result = try importer.preview(url: url, sampleRows: 50, encoding: encodingChoice)
             preview = result
             if tableName.isEmpty {
                 tableName = url.deletingPathExtension().lastPathComponent
@@ -187,6 +217,9 @@ struct ImportFlatFileSheet: View {
             statusText = "Detected \(result.columns.count) columns."
             isError = false
         } catch {
+            // An older preview belongs to another file or another encoding: importing it
+            // would load something other than what this error is about.
+            preview = nil
             statusText = String(describing: error)
             isError = true
         }
@@ -210,7 +243,8 @@ struct ImportFlatFileSheet: View {
             do {
                 let count = try await importer.importFile(
                     url: url, database: database, schema: targetSchema, table: targetTable,
-                    preview: preview, createTable: shouldCreate, truncateFirst: shouldTruncate,
+                    preview: preview, encoding: preview.encoding,
+                    createTable: shouldCreate, truncateFirst: shouldTruncate,
                     batchSize: 500
                 ) { fraction, done in
                     Task { @MainActor in

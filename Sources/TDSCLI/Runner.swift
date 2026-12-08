@@ -40,6 +40,76 @@ func printResult(_ result: TDSQueryResult, limit: Int = 10) {
     for error in result.errors { print("  ERROR: \(error.formatted)") }
 }
 
+/// `tdscli import <file> [--encoding <name>] [--table [schema.]table]`, read from the
+/// argument list itself, so a path with spaces in it stays one path.
+struct ImportArguments {
+    struct Problem: Error {
+        let message: String
+    }
+
+    static let usage = "       tdscli import <file> [--encoding <name>] [--table [schema.]table]\n"
+        + "         previews a delimited file as the Import Flat File wizard does; with --table it also\n"
+        + "         creates that table in SQL_DB (default ShopDemo) and loads the file into it.\n"
+        + "         --encoding reads the file as one of "
+        + FlatFileEncoding.allCases.map { $0.name.lowercased().replacingOccurrences(of: " ", with: "") }
+            .joined(separator: ", ")
+        + " instead of the detected encoding.\n"
+
+    var file: URL
+    var encoding: FlatFileEncoding?
+    var schema = "dbo"
+    var table: String?
+
+    static func parse(_ arguments: [String]) -> Result<ImportArguments, Problem> {
+        func unbracket(_ part: String) -> String {
+            if part.hasPrefix("["), part.hasSuffix("]"), part.count >= 2 {
+                return String(part.dropFirst().dropLast()).replacingOccurrences(of: "]]", with: "]")
+            }
+            return part
+        }
+        var path: String?
+        var encoding: FlatFileEncoding?
+        var schema = "dbo"
+        var table: String?
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            guard argument == "--encoding" || argument == "--table" else {
+                if argument.hasPrefix("--") { return .failure(Problem(message: "no option called \(argument)")) }
+                if let path { return .failure(Problem(message: "one file at a time: \(path), \(argument)")) }
+                path = argument
+                index += 1
+                continue
+            }
+            guard index + 1 < arguments.count else {
+                return .failure(Problem(message: "\(argument) needs a value"))
+            }
+            let value = arguments[index + 1]
+            index += 2
+            if argument == "--encoding" {
+                guard let named = FlatFileEncoding(name: value) else {
+                    return .failure(Problem(message: "no encoding called '\(value)'"))
+                }
+                encoding = named
+            } else {
+                let parts = value.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+                    .map { unbracket(String($0)) }
+                guard let name = parts.last, parts.allSatisfy({ !$0.isEmpty }) else {
+                    return .failure(Problem(message: "'\(value)' is not a table name"))
+                }
+                if parts.count == 2 { schema = parts[0] }
+                table = name
+            }
+        }
+        guard let path else { return .failure(Problem(message: "which file?")) }
+        guard FileManager.default.isReadableFile(atPath: path) else {
+            return .failure(Problem(message: "cannot read \(path)"))
+        }
+        return .success(ImportArguments(file: URL(fileURLWithPath: path), encoding: encoding,
+                                        schema: schema, table: table))
+    }
+}
+
 @main
 struct Runner {
     static func main() async {
@@ -51,13 +121,25 @@ struct Runner {
         // Anything unrecognised, --help included, used to fall through to the full suite,
         // which rewrites the demo database's tables. Say what exists before connecting.
         let commands = ["all", "query", "tree", "script", "activity", "export", "intellisense",
-                        "edit", "admin", "format", "concurrency"]
+                        "edit", "admin", "format", "concurrency", "import"]
         guard commands.contains(command) else {
             let stream = command == "--help" || command == "-h" ? stdout : stderr
             fputs("usage: tdscli [\(commands.joined(separator: "|"))] [argument]\n"
+                  + ImportArguments.usage
                   + "Live smoke tests against SQL_HOST:SQL_PORT (default 127.0.0.1:11433).\n",
                   stream)
             exit(command == "--help" || command == "-h" ? 0 : 2)
+        }
+        // A file that is not there or an encoding with no such name is said before connecting.
+        var importArguments: ImportArguments?
+        if command == "import" {
+            switch ImportArguments.parse(Array(CommandLine.arguments.dropFirst(2))) {
+            case .success(let parsed):
+                importArguments = parsed
+            case .failure(let problem):
+                fputs("tdscli import: \(problem.message)\n" + ImportArguments.usage, stderr)
+                exit(2)
+            }
         }
 
         do {
@@ -98,6 +180,11 @@ struct Runner {
 
             case "concurrency":
                 try await runConcurrency(session: session)
+
+            case "import":
+                if let importArguments {
+                    try await runImport(session: session, arguments: importArguments)
+                }
 
             default:
                 try await runTree(session: session)
@@ -330,6 +417,37 @@ struct Runner {
         print("imported rows: \(count)")
         printResult(try await connection.query(
             "SELECT TOP 3 * FROM dbo.CustomersImported ORDER BY CustomerId"))
+    }
+
+    /// A file of the user's, previewed as the Import Flat File wizard previews it and, with
+    /// --table, loaded into a new table in SQL_DB. Not part of `all`: it writes only where
+    /// it is told to.
+    static func runImport(session: SQLServerSession, arguments: ImportArguments) async throws {
+        print("\n=== Import flat file ===")
+        let importer = FlatFileImporter(session: session)
+        let preview = try importer.preview(url: arguments.file, sampleRows: 20, encoding: arguments.encoding)
+        let delimiter = [",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe"][preview.detectedDelimiter]
+            ?? preview.detectedDelimiter
+        print("import preview: delimiter=\(delimiter) header=\(preview.hasHeaderRow) "
+              + "columns=\(preview.columns.count) encoding=\(preview.encodingName) "
+              + "(\(arguments.encoding == nil ? "detected" : "chosen"))")
+        for column in preview.columns {
+            print("  \(column.sourceName) -> \(column.targetName) \(column.sqlType)")
+        }
+        for row in preview.sampleRows.prefix(5) {
+            print("  row: " + row.joined(separator: " | "))
+        }
+        guard let table = arguments.table else { return }
+        // No encoding here: the import reads the file the way the preview did.
+        let count = try await importer.importFile(url: arguments.file, database: database,
+                                                  schema: arguments.schema, table: table,
+                                                  preview: preview, createTable: true,
+                                                  truncateFirst: false, batchSize: 500) { _, _ in }
+        print("imported rows: \(count) into \(database).\(arguments.schema).\(table)")
+        let connection = try await session.openConnection(database: database)
+        defer { Task { try? await connection.close() } }
+        printResult(try await connection.query(
+            "SELECT TOP 5 * FROM \(SQLIdentifier.quote(schema: arguments.schema, name: table));"))
     }
 
     // MARK: - IntelliSense and editing
