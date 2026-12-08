@@ -600,5 +600,103 @@ func runAuditSchemaCompareTests(_ t: TestRunner) {
             t.expect(written.contains("\"formatVersion\" : 2"), "SC13 a new snapshot file is written as format 2",
                      lines(containing: "formatVersion", in: written))
         }
+
+        // SC14: the same for scripts folders. A folder this tool writes holds DatabaseInfo.json;
+        // 1.7.1 and earlier wrote it without a format and wrote no CONNECT line for any user, a
+        // disabled one included, so such a folder's CONNECT is unknown (format 1). A folder
+        // without DatabaseInfo.json (SSMS, SSDT, by hand) follows the current rules.
+        do {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ssms-sc14-\(ProcessInfo.processInfo.processIdentifier)")
+            try? FileManager.default.removeItem(at: root)
+            defer { try? FileManager.default.removeItem(at: root) }
+            func folder(_ name: String, info: String?, user: String) -> URL {
+                let url = root.appendingPathComponent(name)
+                let users = url.appendingPathComponent("Security/Users")
+                try? FileManager.default.createDirectory(at: users, withIntermediateDirectories: true)
+                try? user.write(to: users.appendingPathComponent("app_user.sql"), atomically: true, encoding: .utf8)
+                if let info {
+                    try? info.write(to: url.appendingPathComponent(ScriptsFolder.infoFileName), atomically: true,
+                                    encoding: .utf8)
+                }
+                return url
+            }
+            func readFolder(_ url: URL) -> SchemaSnapshot? { try? ScriptsFolder.read(from: url) }
+            func text(_ url: URL, _ file: String) -> String {
+                (try? String(contentsOf: url.appendingPathComponent(file), encoding: .utf8)) ?? ""
+            }
+            let user = "CREATE USER [app_user] WITHOUT LOGIN WITH DEFAULT_SCHEMA = [dbo]\nGO\n"
+            let denied = parse(user + "DENY CONNECT TO [app_user]\nGO\n", origin: "Database")
+            let member = parse(user + "ALTER ROLE [db_datareader] ADD MEMBER [app_user]\nGO\n", origin: "Member")
+            // DatabaseInfo.json as 1.7.1 writes it, and the same marked with format 2.
+            let oldInfo = """
+                {
+                  "compatibilityLevel" : 160,
+                  "databaseName" : "Shop",
+                  "defaultCollation" : "\(collation)",
+                  "generatedBy" : "SSMS for Mac"
+                }
+                """
+            let newInfo = oldInfo.replacingOccurrences(of: "  \"generatedBy\"",
+                                                       with: "  \"formatVersion\" : 2,\n  \"generatedBy\"")
+
+            let old = readFolder(folder("old", info: oldInfo, user: user))
+            let fromOld = old.flatMap { row($0, denied, "app_user") }
+            let toOld = old.flatMap { row(denied, $0, "app_user") }
+            let fromOldScript = old.map { deploymentScript($0, denied) } ?? "(no folder)"
+            t.expect(fromOld?.status == .identical && toOld?.status == .identical && !fromOldScript.contains("CONNECT"),
+                     "SC14 a folder written by 1.7.1 and a user with DENY CONNECT compare equal, with no CONNECT statement",
+                     describe(fromOld) + " / " + describe(toOld) + " — " + lines(containing: "CONNECT", in: fromOldScript))
+
+            let bare = readFolder(folder("bare", info: nil, user: user))
+            let marked = readFolder(folder("marked", info: newInfo, user: user))
+            let bareScript = bare.map { deploymentScript($0, denied) } ?? "(no folder)"
+            let markedScript = marked.map { deploymentScript($0, denied) } ?? "(no folder)"
+            let bareRow = bare.flatMap { row($0, denied, "app_user") }
+            let markedRow = marked.flatMap { row($0, denied, "app_user") }
+            t.expect(bareRow?.status == .different && bareScript.contains("GRANT CONNECT TO [app_user]")
+                     && markedRow?.status == .different && markedScript.contains("GRANT CONNECT TO [app_user]"),
+                     "SC14 a folder without DatabaseInfo.json or marked format 2 still differs from DENY CONNECT",
+                     describe(bareRow) + " / " + describe(markedRow))
+
+            var saved = parse(user, origin: "Saved")
+            let written2 = root.appendingPathComponent("written2")
+            _ = try? ScriptsFolder.write(saved, to: written2)
+            saved.formatVersion = 1
+            let written1 = root.appendingPathComponent("written1")
+            _ = try? ScriptsFolder.write(saved, to: written1)
+            t.expect(text(written1, ScriptsFolder.infoFileName).contains("\"formatVersion\" : 1")
+                     && readFolder(written1)?.formatVersion == 1,
+                     "SC14 a folder written from a format-1 snapshot is marked format 1",
+                     text(written1, ScriptsFolder.infoFileName))
+            t.expect(text(written2, ScriptsFolder.infoFileName).contains("\"formatVersion\" : 2"),
+                     "SC14 a folder written from a current snapshot is marked format 2",
+                     text(written2, ScriptsFolder.infoFileName))
+
+            // Deploying into a 1.7.1 folder rewrites the user but leaves the folder's marker alone.
+            let oldFolder = folder("old-apply", info: oldInfo, user: user)
+            if let target = readFolder(oldFolder) {
+                _ = try? ScriptsFolder.apply(SchemaComparer().compare(source: member, target: target), to: oldFolder)
+            }
+            t.expect(text(oldFolder, "Security/Users/app_user.sql").contains("db_datareader")
+                     && text(oldFolder, ScriptsFolder.infoFileName) == oldInfo
+                     && readFolder(oldFolder)?.formatVersion == 1,
+                     "SC14 deploying into a 1.7.1 folder leaves its DatabaseInfo.json alone, so it stays format 1",
+                     text(oldFolder, ScriptsFolder.infoFileName))
+            // Deploying a format-1 snapshot into a current folder writes the user without knowing
+            // its CONNECT (the folder's DENY line goes), so the folder is marked format 1 from then on.
+            var oldMember = member
+            oldMember.formatVersion = 1
+            let currentFolder = folder("current-apply", info: newInfo, user: user + "DENY CONNECT TO [app_user]\nGO\n")
+            if let target = readFolder(currentFolder) {
+                _ = try? ScriptsFolder.apply(SchemaComparer().compare(source: oldMember, target: target), to: currentFolder)
+            }
+            let downgraded = readFolder(currentFolder)
+            let downgradedScript = downgraded.map { deploymentScript($0, denied) } ?? "(no folder)"
+            t.expect(downgraded?.formatVersion == 1 && !downgradedScript.contains("CONNECT"),
+                     "SC14 a current folder a format-1 snapshot is deployed into is marked format 1",
+                     text(currentFolder, ScriptsFolder.infoFileName) + " — "
+                     + lines(containing: "CONNECT", in: downgradedScript))
+        }
     }
 }
