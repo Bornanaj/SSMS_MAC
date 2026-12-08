@@ -110,7 +110,9 @@ public enum FlatFileEncoding: String, CaseIterable, Sendable, Hashable, Identifi
         case .utf16BigEndian:
             return String(data: data.starts(with: [0xFE, 0xFF]) ? data.dropFirst(2) : data,
                           encoding: .utf16BigEndian)
-        case .windows1256: return Windows1256.decode(data)
+        // TDSKit's table for 1256: Apple's lacks Microsoft's eight Persian and Urdu letters, so
+        // Foundation refuses any text with ک in it, which is nearly every Persian file.
+        case .windows1256: return SingleByteCodePage.windows1256.decode(data)
         case .windows1252: return String(data: data, encoding: .windowsCP1252)
         case .windows1250: return String(data: data, encoding: .windowsCP1250)
         case .windows1251: return String(data: data, encoding: .windowsCP1251)
@@ -118,45 +120,6 @@ public enum FlatFileEncoding: String, CaseIterable, Sendable, Hashable, Identifi
         case .windows1254: return String(data: data, encoding: .windowsCP1254)
         case .isoLatin1: return String(data: data, encoding: .isoLatin1)
         }
-    }
-}
-
-/// Microsoft's code page 1256, written out rather than taken from Foundation. Apple's
-/// Windows-1256 predates the eight letters Microsoft added for Persian and Urdu (0x8A ٹ,
-/// 0x8F ڈ, 0x98 ک, 0x9A ڑ, 0x9F ں, 0xAA ھ, 0xC0 ہ, 0xFF ے), so `String(data:encoding:)`
-/// refuses any text with ک in it, which is nearly every Persian file. Every byte has a
-/// character here, so decoding never fails.
-enum Windows1256 {
-    /// The characters of 0x80…0xFF, as Microsoft's table (and iconv's CP1256) maps them;
-    /// 0x00…0x7F are ASCII.
-    static let upperHalf: [UInt16] = [
-        0x20AC, 0x067E, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,  // 0x80
-        0x02C6, 0x2030, 0x0679, 0x2039, 0x0152, 0x0686, 0x0698, 0x0688,  // 0x88
-        0x06AF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,  // 0x90
-        0x06A9, 0x2122, 0x0691, 0x203A, 0x0153, 0x200C, 0x200D, 0x06BA,  // 0x98
-        0x00A0, 0x060C, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,  // 0xA0
-        0x00A8, 0x00A9, 0x06BE, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,  // 0xA8
-        0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7,  // 0xB0
-        0x00B8, 0x00B9, 0x061B, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x061F,  // 0xB8
-        0x06C1, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627,  // 0xC0
-        0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F,  // 0xC8
-        0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x00D7,  // 0xD0
-        0x0637, 0x0638, 0x0639, 0x063A, 0x0640, 0x0641, 0x0642, 0x0643,  // 0xD8
-        0x00E0, 0x0644, 0x00E2, 0x0645, 0x0646, 0x0647, 0x0648, 0x00E7,  // 0xE0
-        0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x0649, 0x064A, 0x00EE, 0x00EF,  // 0xE8
-        0x064B, 0x064C, 0x064D, 0x064E, 0x00F4, 0x064F, 0x0650, 0x00F7,  // 0xF0
-        0x0651, 0x00F9, 0x0652, 0x00FB, 0x00FC, 0x200E, 0x200F, 0x06D2   // 0xF8
-    ]
-
-    static func character(_ byte: UInt8) -> UInt16 {
-        byte < 0x80 ? UInt16(byte) : upperHalf[Int(byte) - 0x80]
-    }
-
-    static func decode(_ data: Data) -> String {
-        var units: [UInt16] = []
-        units.reserveCapacity(data.count)
-        for byte in data { units.append(character(byte)) }
-        return String(decoding: units, as: UTF16.self)
     }
 }
 
@@ -410,7 +373,7 @@ public struct FlatFileImporter: Sendable {
                 var arabicScript = true
                 var latinLetters = true
                 while index < bytes.count, bytes[index] >= 0x80 {
-                    let character = Windows1256.character(bytes[index])
+                    let character = SingleByteCodePage.windows1256.character(bytes[index])
                     switch character {
                     case 0x00AB, 0x00BB, 0x060C, 0x061B, 0x061F, 0x0640, 0x064B...0x0652, 0x200C...0x200F:
                         break

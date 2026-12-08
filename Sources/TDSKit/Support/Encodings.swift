@@ -25,8 +25,12 @@ public enum TDSEncodings {
         }
     }
 
-    /// Decode bytes using a code page, falling back progressively so we never lose data.
+    /// Decode bytes using a code page. The single-byte code pages SQL Server collations use are
+    /// read from SQL Server's own tables (`SingleByteCodePage`), which give every byte a
+    /// character, so they never fail; any other code page goes through Foundation, falling back
+    /// progressively so we never lose data.
     public static func decode(_ bytes: [UInt8], codePage: UInt32) -> String {
+        if let singleByte = SingleByteCodePage(codePage: codePage) { return singleByte.decode(bytes) }
         let data = Data(bytes)
         let enc = encoding(forCodePage: codePage)
         if let s = String(data: data, encoding: enc) { return s }
@@ -35,7 +39,10 @@ public enum TDSEncodings {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    /// Encode a string for a code page: by the same tables as `decode` for the single-byte code
+    /// pages, where a character with no byte becomes "?", and by Foundation otherwise.
     public static func encode(_ string: String, codePage: UInt32) -> [UInt8] {
+        if let singleByte = SingleByteCodePage(codePage: codePage) { return singleByte.encode(string) }
         let enc = encoding(forCodePage: codePage)
         if let d = string.data(using: enc, allowLossyConversion: true) { return [UInt8](d) }
         return [UInt8](string.utf8)
