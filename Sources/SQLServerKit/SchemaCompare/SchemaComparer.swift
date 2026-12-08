@@ -440,6 +440,9 @@ public struct SchemaDifferenceDescriber: Sendable {
         if source.isSparse != target.isSparse, !options.ignoreSparseAndColumnSets {
             lines.append("Column \(name): SPARSE \(target.isSparse ? "on" : "off") → \(source.isSparse ? "on" : "off")")
         }
+        if source.isHidden != target.isHidden {
+            lines.append("Column \(name): HIDDEN \(target.isHidden ? "on" : "off") → \(source.isHidden ? "on" : "off")")
+        }
         if source.isRowGuidCol != target.isRowGuidCol { lines.append("Column \(name): ROWGUIDCOL changes") }
         if source.maskingFunction != target.maskingFunction { lines.append("Column \(name): masking function changes") }
         if source.isFileStream != target.isFileStream { lines.append("Column \(name): FILESTREAM changes") }

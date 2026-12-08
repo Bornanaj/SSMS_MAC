@@ -601,9 +601,8 @@ struct TableAlterPlanner {
         var temporaryDefaults: [String] = []
         let periodColumns: Set<String> = Set([want.temporal?.periodStartColumn.lowercased(),
                                               want.temporal?.periodEndColumn.lowercased()].compactMap { $0 })
-        let addPeriod = want.temporal != nil && (have.temporal == nil || columnBatches.contains {
-            $0.hasSuffix("DROP PERIOD FOR SYSTEM_TIME")
-        })
+        let dropPeriod = columnBatches.contains { $0.hasSuffix("DROP PERIOD FOR SYSTEM_TIME") }
+        let addPeriod = want.temporal != nil && (have.temporal == nil || dropPeriod)
         var periodDefinitions: [String] = []
         for column in pairing.added where !column.isComputed {
             if addPeriod, periodColumns.contains(column.name.lowercased()) {
@@ -635,6 +634,15 @@ struct TableAlterPlanner {
             parts.append("PERIOD FOR SYSTEM_TIME (\(SQLIdentifier.quote(temporal.periodStartColumn)), "
                          + "\(SQLIdentifier.quote(temporal.periodEndColumn)))")
             columnBatches.append("ALTER TABLE \(target) ADD " + parts.joined(separator: ", "))
+        }
+        // HIDDEN, which only a GENERATED ALWAYS column can carry (Msg 13735): it is set against
+        // what the period changes above leave, as DROP PERIOD clears it and ADD PERIOD turns
+        // existing columns into visible period columns. Added ones are declared HIDDEN already.
+        for pair in pairing.pairs where pair.desired.generatedAlways != nil {
+            let hiddenNow = pair.actual.isHidden && !dropPeriod && !addPeriod
+            if pair.desired.isHidden != hiddenNow {
+                columnBatches.append(hiddenStatement(pair.desired, table: target))
+            }
         }
         for constraint in temporaryDefaults {
             columnBatches.append(writer.dropConstraintStatement(name: constraint, table: target))
@@ -923,6 +931,11 @@ struct TableAlterPlanner {
             batches.append("ALTER TABLE \(target) ADD PERIOD FOR SYSTEM_TIME ("
                            + "\(SQLIdentifier.quote(temporal.periodStartColumn)), "
                            + "\(SQLIdentifier.quote(temporal.periodEndColumn)))")
+            // The copy was created with plain columns; only now that they are period columns
+            // can they be hidden again (Msg 13735).
+            for column in want.columns where column.generatedAlways != nil && column.isHidden {
+                batches.append(hiddenStatement(column, table: target))
+            }
         }
         if let key = want.primaryKey { batches.append(writer.addKeyConstraintStatement(key, table: target)) }
         for key in want.uniqueConstraints { batches.append(writer.addKeyConstraintStatement(key, table: target)) }
@@ -951,8 +964,18 @@ struct TableAlterPlanner {
         let old = previous?.permissions ?? []
         var oldSlots: [String: PermissionDefinition] = [:]
         for permission in old { oldSlots[permission.slotKey] = permission }
+        // Without an entry the object still holds what CREATE gave it, so a DENY or WITH GRANT
+        // OPTION of that permission goes back to the plain grant rather than being revoked.
+        var wanted = desired.permissions
+        let wantedSlots = Set(wanted.map(\.slotKey))
+        for permission in old where !wantedSlots.contains(permission.slotKey)
+            && SchemaNormalizer.comesWithCreate(permission, on: desired.type) {
+            var grant = permission
+            grant.state = "GRANT"
+            wanted.append(grant)
+        }
         var newSlots: Set<String> = []
-        for permission in desired.permissions {
+        for permission in wanted {
             newSlots.insert(permission.slotKey)
             if let existing = oldSlots[permission.slotKey] {
                 if existing.state.uppercased() != permission.state.uppercased() {
@@ -1038,6 +1061,13 @@ struct TableAlterPlanner {
         if column.isSparse { text += " SPARSE" }
         text += column.isNullable ? " NULL" : " NOT NULL"
         return text
+    }
+
+    /// `ADD HIDDEN` or `DROP HIDDEN`, whichever gives `column` its HIDDEN setting. Both work with
+    /// system versioning on.
+    private func hiddenStatement(_ column: ColumnDefinition, table: String) -> String {
+        "ALTER TABLE \(table) ALTER COLUMN \(SQLIdentifier.quote(column.name)) "
+            + (column.isHidden ? "ADD" : "DROP") + " HIDDEN"
     }
 
     private func periodColumnDefinition(_ column: ColumnDefinition) -> String {

@@ -454,5 +454,98 @@ func runAuditSchemaCompareTests(_ t: TestRunner) {
             t.expect(!deploymentScript(source, target).contains("DROP TABLE [dbo].[EmployeeHistory]"),
                      "SC temporal: the deployment does not drop the history table")
         }
+
+        // SC11: HIDDEN can only be set on a GENERATED ALWAYS column (Msg 13735). A rebuild creates
+        // the new table with plain period columns and turns them into period columns with ADD
+        // PERIOD, so HIDDEN has to be added after that; and a difference in HIDDEN alone has to
+        // be deployed with ALTER COLUMN … ADD / DROP HIDDEN.
+        do {
+            func employee(identity: String = "", hidden: Bool) -> SchemaSnapshot {
+                let flag = hidden ? " HIDDEN" : ""
+                return parse("""
+                    CREATE TABLE [dbo].[Employee] ([Id] int \(identity)NOT NULL CONSTRAINT [PK_Employee] PRIMARY KEY,
+                        [Name] nvarchar(50) NULL,
+                        [ValidFrom] datetime2 GENERATED ALWAYS AS ROW START\(flag) NOT NULL,
+                        [ValidTo] datetime2 GENERATED ALWAYS AS ROW END\(flag) NOT NULL,
+                        PERIOD FOR SYSTEM_TIME ([ValidFrom], [ValidTo]))
+                    WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = [dbo].[EmployeeHistory]))
+                    GO
+                    """, origin: "Employee")
+            }
+            func hidden(_ verb: String, _ column: String) -> String {
+                "ALTER TABLE [dbo].[Employee] ALTER COLUMN [\(column)] \(verb) HIDDEN"
+            }
+
+            let rebuild = deploymentScript(employee(identity: "IDENTITY(1,1) ", hidden: true), employee(hidden: true))
+            let period = offset(of: "ADD PERIOD FOR SYSTEM_TIME", in: rebuild)
+            let hiddenFrom = offset(of: hidden("ADD", "ValidFrom"), in: rebuild)
+            let hiddenTo = offset(of: hidden("ADD", "ValidTo"), in: rebuild)
+            let versioning = offset(of: "SET (SYSTEM_VERSIONING = ON", in: rebuild)
+            t.expect(rebuild.contains("SSMS_Rebuild_Employee") && period >= 0 && hiddenFrom > period && hiddenTo > period
+                     && versioning > max(hiddenFrom, hiddenTo),
+                     "SC11 rebuilding a temporal table adds HIDDEN back after ADD PERIOD, before SYSTEM_VERSIONING = ON",
+                     "ADD PERIOD at \(period), ADD HIDDEN at \(hiddenFrom) and \(hiddenTo), SYSTEM_VERSIONING = ON at "
+                     + "\(versioning) — " + lines(containing: "HIDDEN", in: rebuild))
+
+            let hiddenOnly = row(employee(hidden: true), employee(hidden: false), "dbo.Employee")
+            let addHidden = deploymentScript(employee(hidden: true), employee(hidden: false))
+            t.expect(addHidden.contains(hidden("ADD", "ValidFrom")) && addHidden.contains(hidden("ADD", "ValidTo"))
+                     && hiddenOnly?.details.contains("Column [ValidFrom]: HIDDEN off → on") == true,
+                     "SC11 a HIDDEN-only difference is described and deployed with ADD HIDDEN",
+                     describe(hiddenOnly) + " — " + lines(containing: "ALTER", in: addHidden))
+            let dropHidden = deploymentScript(employee(hidden: false), employee(hidden: true))
+            t.expect(dropHidden.contains(hidden("DROP", "ValidFrom")) && dropHidden.contains(hidden("DROP", "ValidTo"))
+                     && !dropHidden.contains("ADD HIDDEN"),
+                     "SC11 a column that stops being HIDDEN is deployed with DROP HIDDEN",
+                     lines(containing: "ALTER", in: dropHidden))
+
+            // Existing columns made into period columns by ADD PERIOD start out visible.
+            let plain = parse("""
+                CREATE TABLE [dbo].[Employee] ([Id] int NOT NULL CONSTRAINT [PK_Employee] PRIMARY KEY,
+                    [Name] nvarchar(50) NULL, [ValidFrom] datetime2 NOT NULL, [ValidTo] datetime2 NOT NULL)
+                GO
+                """, origin: "Plain")
+            let convert = deploymentScript(employee(hidden: true), plain)
+            let convertPeriod = offset(of: "ADD PERIOD FOR SYSTEM_TIME", in: convert)
+            t.expect(convertPeriod >= 0 && offset(of: hidden("ADD", "ValidFrom"), in: convert) > convertPeriod
+                     && offset(of: hidden("ADD", "ValidTo"), in: convert) > convertPeriod,
+                     "SC11 columns turned into hidden period columns get HIDDEN after ADD PERIOD",
+                     lines(containing: "ALTER", in: convert))
+        }
+
+        // SC12: CREATE USER grants the user CONNECT, and SSMS and SSDT script that grant as
+        // GRANT CONNECT TO [user]. A plain grant is the state every user starts in, so it is the
+        // same whether a source writes it out or not, while DENY CONNECT (a disabled user) and
+        // WITH GRANT OPTION are differences, and taking them away must leave the user able to
+        // connect: REVOKE CONNECT would remove the implicit grant as well.
+        do {
+            let user = "CREATE USER [app_user] WITHOUT LOGIN WITH DEFAULT_SCHEMA = [dbo]\nGO\n"
+            let scripted = parse(user + "GRANT CONNECT TO [app_user]\nGO\n", origin: "Scripts")
+            // The same user as the database reports it when nothing more than CREATE USER was run.
+            let database = parse(user, origin: "Database")
+            let difference = row(scripted, database, "app_user")
+            t.expect(difference?.status == .identical,
+                     "SC12 a user scripted with GRANT CONNECT compares equal to the database it came from",
+                     describe(difference))
+            let reverse = row(database, scripted, "app_user")
+            t.expect(reverse?.status == .identical,
+                     "SC12 a user without the GRANT CONNECT line compares equal to one with it", describe(reverse))
+            let file = try? SchemaSnapshotFile.decode(SchemaSnapshotFile.encode(scripted))
+            let fromFile = file.flatMap { row($0, database, "app_user") }
+            t.expect(fromFile?.status == .identical,
+                     "SC12 a snapshot file holding GRANT CONNECT compares equal to the database", describe(fromFile))
+
+            let denied = parse(user + "DENY CONNECT TO [app_user]\nGO\n", origin: "Denied")
+            let undeny = deploymentScript(database, denied)
+            t.expect(undeny.contains("GRANT CONNECT TO [app_user]") && !undeny.contains("REVOKE CONNECT"),
+                     "SC12 taking away DENY CONNECT grants CONNECT again instead of revoking it",
+                     lines(containing: "CONNECT", in: undeny))
+            let grantable = parse(user + "GRANT CONNECT TO [app_user] WITH GRANT OPTION\nGO\n", origin: "Grantable")
+            let ungrant = deploymentScript(database, grantable)
+            let statements = ungrant.split(separator: "\n").filter { $0.contains("CONNECT") }
+            t.expect(statements.last == "GRANT CONNECT TO [app_user]",
+                     "SC12 taking away WITH GRANT OPTION leaves the plain CONNECT grant",
+                     statements.joined(separator: " / "))
+        }
     }
 }

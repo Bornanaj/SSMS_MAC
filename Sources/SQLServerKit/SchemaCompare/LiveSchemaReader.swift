@@ -1482,9 +1482,9 @@ public struct LiveSchemaReader: Sendable {
             let target: SchemaObjectKey?
             switch row.int("class") {
             case 0:
-                // Database-level permissions are part of the grantee principal. CONNECT is
-                // implied by CREATE USER and would show up as noise on every user.
-                guard permission.permission.uppercased() != "CONNECT" else { continue }
+                // Database-level permissions are part of the grantee principal. CONNECT is read
+                // in every state: the plain grant CREATE USER gives is left out when comparing
+                // (SchemaNormalizer.comesWithCreate), a DENY or WITH GRANT OPTION is not.
                 target = context.principalKeys[row.int("grantee_id")]
             case 1: target = context.objectKeys[majorID]
             case 3: target = context.schemaKeys[majorID]

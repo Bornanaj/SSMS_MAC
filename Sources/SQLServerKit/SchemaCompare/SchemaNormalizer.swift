@@ -26,6 +26,9 @@ public struct SchemaNormalizer: Sendable {
         if options.ignorePermissions || (isPrincipal && options.ignoreUsersPermissionsAndRoleMemberships) {
             object.permissions = []
         }
+        object.permissions.removeAll { permission in
+            permission.state.uppercased() == "GRANT" && Self.comesWithCreate(permission, on: object.type)
+        }
         if isPrincipal && options.ignoreUsersPermissionsAndRoleMemberships {
             object.roleMemberships = []
         }
@@ -71,6 +74,18 @@ public struct SchemaNormalizer: Sendable {
             object.body = Self.withoutCollations(object.body)
         }
         return object
+    }
+
+    /// Whether `permission`, in whatever state, is one an object of `type` is granted by being
+    /// created: CREATE USER grants the new user CONNECT on the database. SSMS and SSDT script
+    /// that grant (`GRANT CONNECT TO [user]`), the catalog lists it and other scripts leave it
+    /// out, so the plain GRANT says nothing and `prepared` leaves it out of every source alike,
+    /// database, scripts or snapshot file. Its other states are real: DENY CONNECT disables the
+    /// user, and WITH GRANT OPTION adds to the grant. Taking one of those away has to end in the
+    /// plain grant, as REVOKE CONNECT would remove the implicit grant too and lock the user out.
+    static func comesWithCreate(_ permission: PermissionDefinition, on type: SchemaObjectType) -> Bool {
+        // A user's own list holds its database-level permissions only, so the grantee is the user.
+        type == .user && permission.permission.uppercased() == "CONNECT" && (permission.column ?? "").isEmpty
     }
 
     private func prepare(_ table: inout TableDefinition) {
