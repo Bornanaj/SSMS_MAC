@@ -368,23 +368,41 @@ public struct ServerReports: Sendable {
             """
 
         case .blockingTransactions:
+            // The commonest head blocker is a session sleeping with a transaction open: it
+            // holds the locks but has no row in sys.dm_exec_requests. So the report starts
+            // from the sessions and takes the request where there is one; a head without one
+            // shows its session's status and the last batch its connection sent. Only a
+            // positive blocker id is a session (-2 to -5 are an orphaned DTC transaction, a
+            // deferred recovery transaction or a latch whose owner is unknown), so only those
+            // are looked up as heads, while whatever waits on the others is still listed.
+            // sys.dm_exec_sessions has database_id and open_transaction_count from 2012.
+            let sessionColumns = info.majorVersion >= 11 || info.isAzure
+            let database = sessionColumns ? "ISNULL(r.database_id, s.database_id)" : "r.database_id"
+            let openTransactions = sessionColumns ? "s.open_transaction_count" : "CAST(NULL AS int)"
             return """
-            SELECT r.session_id AS [Session],
-                   r.blocking_session_id AS [Blocked by],
+            SELECT s.session_id AS [Session],
+                   ISNULL(r.blocking_session_id, 0) AS [Blocked by],
                    s.login_name AS [Login],
-                   ISNULL(DB_NAME(r.database_id), N'') AS [Database],
-                   r.status AS [Status],
+                   ISNULL(DB_NAME(\(database)), N'') AS [Database],
+                   ISNULL(r.status, s.status) AS [Status],
                    r.wait_type AS [Wait type],
-                   r.wait_time AS [Wait ms],
+                   ISNULL(r.wait_time, 0) AS [Wait ms],
+                   \(openTransactions) AS [Open transactions],
                    ISNULL(s.host_name, N'') AS [Host],
                    ISNULL(SUBSTRING(t.text, 1, 200), N'') AS [Statement]
-            FROM sys.dm_exec_requests AS r
-            JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
-            OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+            FROM sys.dm_exec_sessions AS s
+            LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id
+            OUTER APPLY (
+                SELECT TOP (1) c.most_recent_sql_handle
+                FROM sys.dm_exec_connections AS c
+                WHERE c.session_id = s.session_id
+                ORDER BY c.connect_time DESC
+            ) AS c
+            OUTER APPLY sys.dm_exec_sql_text(COALESCE(r.sql_handle, c.most_recent_sql_handle)) AS t
             WHERE r.blocking_session_id <> 0
-               OR r.session_id IN (SELECT blocking_session_id FROM sys.dm_exec_requests
-                                   WHERE blocking_session_id <> 0)
-            ORDER BY r.blocking_session_id DESC, r.wait_time DESC
+               OR s.session_id IN (SELECT blocking_session_id FROM sys.dm_exec_requests
+                                   WHERE blocking_session_id > 0)
+            ORDER BY ISNULL(r.blocking_session_id, 0) DESC, ISNULL(r.wait_time, 0) DESC, s.session_id
             """
 
         case .memoryUsage:

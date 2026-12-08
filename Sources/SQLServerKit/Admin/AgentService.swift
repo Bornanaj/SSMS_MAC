@@ -125,7 +125,9 @@ public struct AgentService: Sendable {
 
     /// The jobs list. msdb stores run_date/run_time as integers, so they are rebuilt into
     /// a real datetime rather than shown as 20260825 / 143012; `next_scheduled_run_date`
-    /// is a datetime already, and agent_datetime takes integers (Msg 257).
+    /// is a datetime already, and agent_datetime takes integers (Msg 257). run_duration
+    /// comes back as the integer it is (NULL for a job that never ran) and
+    /// `formatDuration` reads it.
     public static let jobsQuery = """
         SELECT CONVERT(nvarchar(36), j.job_id) AS job_id,
                j.name,
@@ -143,7 +145,7 @@ public struct AgentService: Sendable {
                       END, N'Never run') AS last_outcome,
                ISNULL(CONVERT(nvarchar(30),
                    msdb.dbo.agent_datetime(h.run_date, h.run_time), 120), N'') AS last_run,
-               ISNULL(RIGHT(N'000000' + CAST(h.run_duration AS nvarchar(10)), 6), N'') AS last_duration,
+               h.run_duration AS last_duration,
                ISNULL(CONVERT(nvarchar(30), ja.next_scheduled_run_date, 120), N'') AS next_run,
                ISNULL(CASE WHEN ja.start_execution_date IS NOT NULL
                             AND ja.stop_execution_date IS NULL
@@ -300,14 +302,14 @@ public struct AgentService: Sendable {
         }
     }
 
-    public func history(jobID: String, limit: Int = 200) async throws -> [AgentJobHistoryEntry] {
-        try await requireAgent()
+    /// One job's history, newest first.
+    public static func historyQuery(jobID: String, limit: Int = 200) -> String {
         let sql = """
         SELECT TOP (\(max(1, limit)))
                h.instance_id, h.step_id, ISNULL(h.step_name, N'(job outcome)') AS step_name,
                ISNULL(CONVERT(nvarchar(30),
                    msdb.dbo.agent_datetime(h.run_date, h.run_time), 120), N'') AS run_at,
-               RIGHT(N'000000' + CAST(h.run_duration AS nvarchar(10)), 6) AS duration,
+               h.run_duration AS duration,
                CASE h.run_status
                    WHEN 0 THEN N'Failed' WHEN 1 THEN N'Succeeded'
                    WHEN 2 THEN N'Retry' WHEN 3 THEN N'Cancelled'
@@ -318,9 +320,14 @@ public struct AgentService: Sendable {
         WHERE h.job_id = @job
         ORDER BY h.instance_id DESC
         """
-        let bound = sql.replacingOccurrences(of: "@job", with: "CONVERT(uniqueidentifier, "
-                                             + SQLIdentifier.literal(jobID) + ")")
-        let result = try await session.metadataQuery(bound, database: "msdb")
+        return sql.replacingOccurrences(of: "@job", with: "CONVERT(uniqueidentifier, "
+                                        + SQLIdentifier.literal(jobID) + ")")
+    }
+
+    public func history(jobID: String, limit: Int = 200) async throws -> [AgentJobHistoryEntry] {
+        try await requireAgent()
+        let result = try await session.metadataQuery(AgentService.historyQuery(jobID: jobID, limit: limit),
+                                                     database: "msdb")
         return (result.resultSets.first?.dictionaries() ?? []).map { row in
             AgentJobHistoryEntry(
                 instanceID: row.int("instance_id"),
@@ -418,14 +425,15 @@ public struct AgentService: Sendable {
 
     // MARK: Formatting
 
-    /// msdb stores durations as HHMMSS packed into an integer.
-    static func formatDuration(_ raw: String) -> String {
-        let digits = raw.filter { $0.isNumber }
-        guard digits.count >= 6 else { return raw.isEmpty ? "" : raw }
-        let padded = String(digits.suffix(6))
-        let hours = Int(padded.prefix(2)) ?? 0
-        let minutes = Int(padded.dropFirst(2).prefix(2)) ?? 0
-        let seconds = Int(padded.suffix(2)) ?? 0
+    /// msdb stores durations as HHMMSS packed into an integer, and the hours have no upper
+    /// bound: 1023456 is 102:34:56. So the value is read as a number rather than cut to its
+    /// last six digits, which showed a 102-hour run as 2:34:56.
+    public static func formatDuration(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard let packed = Int(text), packed >= 0 else { return text }
+        let hours = packed / 10000
+        let minutes = (packed / 100) % 100
+        let seconds = packed % 100
         if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, seconds) }
         return String(format: "%d:%02d", minutes, seconds)
     }
