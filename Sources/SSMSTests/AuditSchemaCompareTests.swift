@@ -547,5 +547,58 @@ func runAuditSchemaCompareTests(_ t: TestRunner) {
                      "SC12 taking away WITH GRANT OPTION leaves the plain CONNECT grant",
                      statements.joined(separator: " / "))
         }
+
+        // SC13: a snapshot file written by 1.7.1 or earlier (format 1) holds no CONNECT in any
+        // state, because the reader of the time left it out. Its users' CONNECT is unknown, so a
+        // comparison with one leaves CONNECT out on both sides as 1.7.1 did: deploying an old
+        // file must not grant CONNECT back to a user disabled with DENY CONNECT. Format 2 records
+        // CONNECT and keeps SC12's rules.
+        do {
+            // The snapshot as a file of `format` decodes; only formatVersion tells the formats apart.
+            func file(_ snapshot: SchemaSnapshot, format: Int) -> SchemaSnapshot? {
+                guard let data = try? SchemaSnapshotFile.encode(snapshot) else { return nil }
+                let json = String(decoding: data, as: UTF8.self)
+                    .replacingOccurrences(of: #""formatVersion" : [0-9]+"#, with: "\"formatVersion\" : \(format)",
+                                          options: .regularExpression)
+                return try? SchemaSnapshotFile.decode(Data(json.utf8))
+            }
+            let user = "CREATE USER [app_user] WITHOUT LOGIN WITH DEFAULT_SCHEMA = [dbo]\nGO\n"
+            let denied = parse(user + "DENY CONNECT TO [app_user]\nGO\n", origin: "Database")
+            let saved = parse(user, origin: "Saved")
+            let member = parse(user + "ALTER ROLE [db_datareader] ADD MEMBER [app_user]\nGO\n", origin: "Member")
+            let old = file(saved, format: 1)
+            let current = file(saved, format: 2)
+
+            let fromOld = old.flatMap { row($0, denied, "app_user") }
+            let fromOldScript = old.map { deploymentScript($0, denied) } ?? "(no snapshot)"
+            let toOld = old.flatMap { row(denied, $0, "app_user") }
+            let toOldScript = old.map { deploymentScript(denied, $0) } ?? "(no snapshot)"
+            t.expect(fromOld?.status == .identical && !fromOldScript.contains("CONNECT")
+                     && toOld?.status == .identical && !toOldScript.contains("CONNECT"),
+                     "SC13 a format-1 snapshot and a user with DENY CONNECT compare equal both ways, with no CONNECT statement",
+                     describe(fromOld) + " / " + describe(toOld) + " — "
+                     + lines(containing: "CONNECT", in: fromOldScript + "\n" + toOldScript))
+            // A user that is altered for another reason gets no CONNECT statement either.
+            let oldMember = file(member, format: 1)
+            let alterScript = oldMember.map { deploymentScript($0, denied) } ?? "(no snapshot)"
+            t.expect(alterScript.contains("ALTER ROLE [db_datareader] ADD MEMBER [app_user]")
+                     && !alterScript.contains("CONNECT"),
+                     "SC13 a user altered from a format-1 snapshot gets no CONNECT statement",
+                     lines(containing: "app_user", in: alterScript))
+
+            let fromCurrent = current.flatMap { row($0, denied, "app_user") }
+            let fromCurrentScript = current.map { deploymentScript($0, denied) } ?? "(no snapshot)"
+            let toCurrent = current.flatMap { row(denied, $0, "app_user") }
+            let toCurrentScript = current.map { deploymentScript(denied, $0) } ?? "(no snapshot)"
+            t.expect(fromCurrent?.status == .different && fromCurrentScript.contains("GRANT CONNECT TO [app_user]")
+                     && toCurrent?.status == .different && toCurrentScript.contains("DENY CONNECT TO [app_user]"),
+                     "SC13 a format-2 snapshot still differs from a user with DENY CONNECT and deploys GRANT or DENY",
+                     describe(fromCurrent) + " / " + describe(toCurrent) + " — "
+                     + lines(containing: "CONNECT", in: fromCurrentScript + "\n" + toCurrentScript))
+
+            let written = (try? SchemaSnapshotFile.encode(saved)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+            t.expect(written.contains("\"formatVersion\" : 2"), "SC13 a new snapshot file is written as format 2",
+                     lines(containing: "formatVersion", in: written))
+        }
     }
 }

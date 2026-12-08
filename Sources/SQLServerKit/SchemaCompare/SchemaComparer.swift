@@ -107,8 +107,8 @@ public struct SchemaComparer: Sendable {
     }
 
     public func compare(source: SchemaSnapshot, target: SchemaSnapshot) -> SchemaComparison {
-        let sourceNormalizer = SchemaNormalizer(options: options, defaultCollation: source.defaultCollation)
-        let targetNormalizer = SchemaNormalizer(options: options, defaultCollation: target.defaultCollation)
+        let sourceNormalizer = SchemaNormalizer(options: options, side: source, other: target)
+        let targetNormalizer = SchemaNormalizer(options: options, side: target, other: source)
         let writer = SchemaScriptWriter(options: SchemaScriptWriter.Options(includeStorage: !options.ignoreFileGroups))
 
         let sourceObjects = source.objects.filter { include($0.key, sourceSide: true) }

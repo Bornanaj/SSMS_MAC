@@ -78,10 +78,10 @@ private struct PlanBuilder {
 
         let comparer = SchemaComparer(options: comparison.options, filter: comparison.filter,
                                       mappings: comparison.mappings)
-        let sourceNormalizer = SchemaNormalizer(options: comparison.options,
-                                                defaultCollation: comparison.source.defaultCollation)
-        let targetNormalizer = SchemaNormalizer(options: comparison.options,
-                                                defaultCollation: comparison.target.defaultCollation)
+        let sourceNormalizer = SchemaNormalizer(options: comparison.options, side: comparison.source,
+                                                other: comparison.target)
+        let targetNormalizer = SchemaNormalizer(options: comparison.options, side: comparison.target,
+                                                other: comparison.source)
         var desiredObjects: [String: SchemaObject] = [:]
         for object in comparison.source.objects {
             let key = SchemaObjectKey(type: object.type,

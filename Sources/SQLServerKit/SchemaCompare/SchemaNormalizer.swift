@@ -12,10 +12,20 @@ public struct SchemaNormalizer: Sendable {
     /// Collation assumed for character columns whose collation is not known, typically ones
     /// parsed from scripts that did not spell it out.
     public let defaultCollation: String
+    /// False when a side of the comparison does not record CONNECT (a format-1 snapshot file):
+    /// a user's CONNECT is then left out in every state, on both sides, so nothing is reported
+    /// or deployed for it, as before format 2.
+    var connectKnown = true
 
     public init(options: SchemaCompareOptions, defaultCollation: String) {
         self.options = options
         self.defaultCollation = defaultCollation
+    }
+
+    /// The normaliser for `side` of a comparison with `other`.
+    init(options: SchemaCompareOptions, side: SchemaSnapshot, other: SchemaSnapshot) {
+        self.init(options: options, defaultCollation: side.defaultCollation)
+        connectKnown = side.recordsConnect && other.recordsConnect
     }
 
     // MARK: - Prepared form
@@ -27,7 +37,8 @@ public struct SchemaNormalizer: Sendable {
             object.permissions = []
         }
         object.permissions.removeAll { permission in
-            permission.state.uppercased() == "GRANT" && Self.comesWithCreate(permission, on: object.type)
+            Self.comesWithCreate(permission, on: object.type)
+                && (permission.state.uppercased() == "GRANT" || !connectKnown)
         }
         if isPrincipal && options.ignoreUsersPermissionsAndRoleMemberships {
             object.roleMemberships = []
@@ -83,6 +94,7 @@ public struct SchemaNormalizer: Sendable {
     /// database, scripts or snapshot file. Its other states are real: DENY CONNECT disables the
     /// user, and WITH GRANT OPTION adds to the grant. Taking one of those away has to end in the
     /// plain grant, as REVOKE CONNECT would remove the implicit grant too and lock the user out.
+    /// Against a snapshot file that does not record CONNECT every state is left out (`connectKnown`).
     static func comesWithCreate(_ permission: PermissionDefinition, on type: SchemaObjectType) -> Bool {
         // A user's own list holds its database-level permissions only, so the grantee is the user.
         type == .user && permission.permission.uppercased() == "CONNECT" && (permission.column ?? "").isEmpty

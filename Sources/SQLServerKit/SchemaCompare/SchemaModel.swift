@@ -846,7 +846,9 @@ public struct SchemaObject: Codable, Hashable, Sendable, Identifiable {
 /// A whole database schema at one moment: what the live reader produces, what a snapshot
 /// file stores and what a scripts folder parses into.
 public struct SchemaSnapshot: Codable, Sendable {
-    public static let currentFormatVersion = 1
+    /// 2 records a user's CONNECT in every state. Format 1 (1.7.1 and earlier) was written while
+    /// the live reader left CONNECT out altogether.
+    public static let currentFormatVersion = 2
 
     public var formatVersion: Int
     /// Where it came from, for headers and reports: `server/database`, a file path, ….
@@ -877,6 +879,10 @@ public struct SchemaSnapshot: Codable, Sendable {
     public func object(_ key: SchemaObjectKey) -> SchemaObject? {
         objects.first { $0.key == key }
     }
+
+    /// Whether the users' CONNECT is recorded, in every state. A format-1 file does not record
+    /// it: a user disabled with DENY CONNECT looks the same as any other there.
+    var recordsConnect: Bool { formatVersion >= 2 }
 
     /// Index by `matchKey`, built once per comparison.
     public func indexed() -> [String: SchemaObject] {
